@@ -1,45 +1,126 @@
-Non-Commercial Software License (MIT-Style, Non-Commercial Use Only)
+Non-Commercial Software License (With Unrestricted Commercial Use of Generated Assets)
 
 Copyright (c) 2026 koerye
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to use,
-copy, modify, merge, publish, and distribute copies of the Software strictly
-for NON-COMMERCIAL purposes (such as personal study, research, and education),
-subject to the following conditions:
+DEFINITIONS
 
-1. Attribution:
+- "Software" means this software, its source code, compiled binaries, desktop
+  and web applications, procedural generation algorithms, shaders, MCP server,
+  scripts, built-in code libraries, and associated documentation files, as well
+  as any modified or derivative software works based on them.
+- "Generated Assets" means any creative output assets produced, sculpted, baked,
+  rendered, or exported by using the Software or invoking its source code —
+  whether created interactively through the Software UI (Web or Electron
+  desktop app) OR generated programmatically by an AI Agent, MCP client, CLI,
+  or automated script calling the Software's source code. Generated Assets
+  include, without limitation, 3D models and scenes (e.g., GLB, glTF, FBX, LOD
+  packages), procedural or baked textures (e.g., BaseColor, Normal, Roughness,
+  AO, Height PNG/WebP maps), rendered images, transparent cutouts, and exported
+  asset presets.
+
+1. Permissions for the Software & Source Code (Non-Commercial + Tool Usage):
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of the Software to:
+   (a) download, copy, study, inspect, modify, merge, publish, and distribute
+       copies of the Software strictly for NON-COMMERCIAL purposes (such as
+       personal study, technical research, education, and non-commercial open
+       sharing); and
+   (b) install and run the Software, or invoke/modify its source code internally
+       (including via AI Agents, MCP tools, or local automation scripts), as a
+       content-creation tool solely to produce Generated Assets, even if those
+       Generated Assets are intended for commercial use.
+
+   Attribution Condition:
    The above copyright notice and this permission notice shall be included in
-   all copies or substantial portions of the Software.
+   all copies or substantial portions of the Software and its source code.
 
-2. Non-Commercial Restriction:
-   You may NOT use the Software, or any derivative work based on the Software,
-   for any commercial purpose without prior written permission from the
-   copyright holder. Commercial purposes include, but are not limited to,
-   selling the Software or its generated assets as a commercial product,
-   integrating the Software into a commercial game, application, or paid
-   service, or using it to directly generate commercial revenue.
+2. Commercial Restriction on the Software & Source Code (PROHIBITED):
+   Without prior written permission from the copyright holder, you may NOT use
+   the Software, its source code, or any derivative software work based on them
+   for any commercial purpose. Prohibited commercial uses include, but are not
+   limited to:
+   (a) selling, sublicensing, renting, or commercially distributing the Software,
+       its source code, or any repackaged/modified version of the Software;
+   (b) integrating, bundling, or embedding the Software, its source code, or
+       runtime procedural generation code into any commercial software,
+       commercial game runtime, commercial engine plugin, or paid application;
+   (c) providing the Software or its source code as a commercial SaaS, paid
+       online generator, paid API, or paid Agent/MCP hosting service; or
+   (d) otherwise directly monetizing the Software itself or its source code.
 
-3. No Warranty:
+3. Unrestricted Rights for Generated Assets (COMMERCIAL USE ALLOWED):
+   Notwithstanding Section 2, ALL Generated Assets — whether created manually
+   inside the Software OR created by an AI Agent / script using the Software's
+   source code — may be used freely for ANY purpose, INCLUDING COMMERCIAL USE,
+   completely royalty-free and without revenue share.
+   (a) You may freely use, edit, publish, distribute, sublicense, or sell
+       Generated Assets in commercial or non-commercial games, films,
+       animations, advertisements, apps, virtual worlds, visualizations, or
+       standalone commercial 3D/texture asset packs.
+   (b) Attribution to the Software or the copyright holder is appreciated but
+       NOT required for Generated Assets.
+   (c) Clear Boundary: This freedom applies strictly to the Generated Assets
+       themselves (output meshes, textures, images, etc.) and does NOT grant
+       permission to commercially distribute, embed, or monetize the Software
+       or its source code. If you import third-party images, textures, or
+       models into the Software, you remain responsible for the rights to those
+       third-party inputs.
+
+4. No Warranty:
    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-   THE SOFTWARE.
+   THE SOFTWARE OR ITS GENERATED ASSETS.
 
 -------------------------------------------------------------------------------
 
-非商业软件使用许可（中文参考说明，以英文条款为准）
+非商业软件使用许可（含生成资产完全自由商用条款 · 中文说明）
 
 版权所有 (c) 2026 koerye
 
-特此免费授予获得本软件及相关文档文件（下称“本软件”）副本的任何人以下权限，
-但仅限【非商业用途】（例如个人学习、技术研究与教学演示）：
-1. 允许下载、运行、复制、修改、合并及以非商业方式分发本软件。
-2. 所有副本或实质性衍生部分均须保留上述版权声明及本许可声明。
-3. 禁止商用：未经版权所有者事先书面许可，不得将本软件或其任何衍生作品用于任何商业
-   用途（包括但不限于售卖本软件、将其集成至商业游戏/商业软件/付费服务中，或用于直接
-   获取商业收益）。
-4. 本软件按“现状”提供，不附带任何明示或暗示的担保。
+名词定义：
+- “软件本体与源码”（Software）：指本软件的源代码、可执行程序、网页端/Electron
+  桌面端应用、程序化生成算法、着色器、MCP 服务端、脚本、内置代码库、文档文件，
+  以及基于前述内容修改或衍生的软件作品。
+- “生成的资产”（Generated Assets）：指通过本软件或调用本源码所创造、雕刻、烘焙、
+  渲染或导出的各类成果资产——无论是由用户在本软件界面内手工创作，还是由 AI Agent、
+  MCP 工具、CLI 或自动化脚本调用本软件源码生成。包括但不限于：3D 模型与场景文件
+  （如 GLB、glTF、FBX、LOD 包）、程序化或烘焙贴图（如 BaseColor、Normal、Roughness、
+  AO、Height 等 PNG/WebP 贴图）、渲染图与透明底抠图等。
+
+一、软件本体与源码的允许范围（非商用 + 创作工具运行许可）
+特此免费授予获得本软件及源码副本的任何人以下权限：
+1. 允许免费下载、复制、学习、研究、修改、合并及以【非商业方式】分发本软件与源码；
+   所有副本或实质性衍生代码均须保留上述版权声明及本 LICENSE 文件。
+2. 允许个人、团队、企业及 AI Agent 免费安装、运行本软件，或在内部调用/运行本源码
+   （含通过 Agent、MCP、本地脚本）作为创作工具生产“生成的资产”，即使所产出的资产
+   将用于商业项目。
+
+二、严格禁止将软件本体与源码用于商业用途
+未经版权所有者（koerye）事先书面授权，严禁将本软件本体、源代码或基于本软件的衍生
+软件作品用于任何商业用途，包括但不限于：
+1. 直接或变相出售、出租、转授权或商业分发本软件本体、源代码及其二次打包/修改版本；
+2. 将本软件本体、源代码、程序化生成器或运行时代码嵌入、打包、集成至商业软件、商业
+   游戏运行时（Runtime）、商业引擎插件或付费应用中；
+3. 将本软件或源代码部署为商业 SaaS、付费在线生成工具、付费 API 或对外收费的
+   Agent/MCP 托管服务；
+4. 其他以软件本体或源码本身直接获取商业收益的行为。
+
+三、软件内与 Agent 使用源码创造的资产完全自由使用（明确允许商用）
+1. 无论是在本软件内创作导出的资产，还是由 AI Agent / 自动化脚本调用本软件源码生成
+   的资产，您均可【任意使用，完全允许商用】，免版税、无商业分成，且无需向版权所有
+   者另行申请商业许可。
+2. 允许将上述生成的资产自由用于商业或非商业游戏、影视、动画、广告、应用程序、虚拟
+   场景、可视化展示，或作为独立 3D 模型/贴图资产包进行发布与售卖。
+3. 使用生成的资产不强制要求署名（若愿意注明出处，我们非常感谢）。
+4. 边界说明：本条自由商用授权仅适用于导出的“生成的资产”（模型、贴图、图片等产物），
+   不包含将软件本体或源码一并商业分发或嵌入商业产品的权利；若您在创作中导入了第三方
+   素材/图片，该第三方素材的版权仍由您自行负责。
+
+四、免责声明
+本软件按“现状”提供，不附带任何明示或暗示的担保。在任何情况下，作者或版权所有者均
+不对因使用本软件或其生成的资产而引起的任何索赔、损害或其他责任承担赔偿责任。
+（如中英文条款存在理解差异，以双方实质一致的上述核心原则为准，并以英文条款为正式文本。）
