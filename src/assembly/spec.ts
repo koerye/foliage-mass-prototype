@@ -23,8 +23,11 @@ export interface GlbHostSpec {
   glbBase64?: string
 }
 
+export type WallHostStyle = 'masonry' | 'timber-facade'
+
 export interface WallHostSpec {
   version: 1
+  style?: WallHostStyle
   name: string
   width: number
   height: number
@@ -501,13 +504,18 @@ export function parseWallHostSpec(raw: unknown): WallHostSpec {
   const d = defaultWallHostSpec()
   if (!raw || typeof raw !== 'object') return d
   const o = raw as Record<string, unknown>
+  const style: WallHostStyle | undefined = o.style === 'timber-facade' ? 'timber-facade' : undefined
+  const isFacade = style === 'timber-facade'
   return {
     version: 1,
-    name: typeof o.name === 'string' && o.name.trim() ? o.name.trim().slice(0, 64) : d.name,
-    width: clamp(o.width as number, 1.4, 8.0, d.width),
-    height: clamp(o.height as number, 1.2, 6.0, d.height),
-    thickness: clamp(o.thickness as number, 0.25, 1.4, d.thickness),
-    seed: Math.max(1, Math.round(clamp(o.seed as number, 1, 999999, d.seed))),
+    ...(style ? { style } : {}),
+    name: typeof o.name === 'string' && o.name.trim()
+      ? o.name.trim().slice(0, 64)
+      : (isFacade ? '欧式半木构山墙' : d.name),
+    width: clamp(o.width as number, 1.4, 8.0, isFacade ? 3.8 : d.width),
+    height: clamp(o.height as number, 1.2, 6.0, isFacade ? 3.9 : d.height),
+    thickness: clamp(o.thickness as number, 0.25, 1.4, isFacade ? 0.50 : d.thickness),
+    seed: Math.max(1, Math.round(clamp(o.seed as number, 1, 999999, isFacade ? 5110 : d.seed))),
   }
 }
 

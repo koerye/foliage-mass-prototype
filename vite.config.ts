@@ -47,6 +47,7 @@ export default defineConfig({
         ...(fs.existsSync(path.resolve(process.cwd(), 'src/clay/main.ts')) ? { clay: 'clay.html' } : {}),
         sketch: 'sketch.html',
         scene: 'scene.html',
+        vineProto: 'vine-proto.html',
         legacy: 'legacy.html',
       },
     },

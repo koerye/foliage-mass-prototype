@@ -126,10 +126,13 @@ const presetEcoCategoryMap: Record<PresetId, EcologicalCategory> = {
   'underwater-sponge-orange': 'aquatic',
   'underwater-sponge-purple': 'aquatic',
 
-  // Vine (3): climbing vines
+  // Vine (6): climbing & draping vines
   'vine-lush-ivy': 'vine',
   'vine-mixed-creeper': 'vine',
   'vine-sparse-tendril': 'vine',
+  'vine-architectural-ivy': 'vine',
+  'vine-gable-drape': 'vine',
+  'vine-wall-creeper': 'vine',
 }
 
 export function classifyPresetId(id: PresetId): EcologicalCategory {

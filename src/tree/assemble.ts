@@ -19,14 +19,13 @@ import { applyCustomLeafNormals, isCustomNormalActive } from './leaf-normals'
 import { buildLotus } from './lotus'
 import { buildPalmFronds, buildPalmWood } from './palm'
 import { buildSkeleton, hasGeometricEdit, hasGlobalBranchOffset, type Skeleton } from './skeleton'
-import { defaultUnderwater, type BarkStyle, type TreeSpec } from './spec'
+import { defaultUnderwater, defaultVine, type BarkStyle, type ShadingSpec, type TreeSpec, type VineSpec } from './spec'
 import { makeBambooLeafTexture, makeFeatherySprayTexture, makeLotusLeafTexture, makeLotusPetalTexture, makePaintedClusterTexture } from './textures'
 import { buildUnderwater, recolorUnderwaterGeometry } from './underwater'
 import { getUnderwaterBaseTextures, getUnderwaterCoralTextures, getUnderwaterKelpTextures, getUnderwaterSpongeTextures } from './underwater-textures'
 import { buildVine } from './vine'
 import { buildHostMeshIndexFromObject, buildVinePreviewHost, type HostMeshIndex } from './vine-host'
 import { getVineTexture } from './vine-textures'
-import { defaultVine } from './spec'
 import { buildWishingAccents } from './wishing-accents'
 import { buildWood } from './wood'
 import { getBarkHeightField, woodSculptLodParams } from './wood-sculpt'
@@ -216,6 +215,44 @@ function getFallbackLotusPetalTex(fallback: Texture): Texture {
   if (typeof document === 'undefined') return fallback
   if (!fallbackLotusPetalTex) fallbackLotusPetalTex = makeLotusPetalTexture()
   return fallbackLotusPetalTex
+}
+
+function createVineLeafMaterial(vSpec: VineSpec, shadingSpec: ShadingSpec): MeshStandardMaterial {
+  if (vSpec.style === 'ivy-cascade') {
+    const mat = makeLeafMaterial(
+      getVineTexture('vine-ivy-sprig-2x2'),
+      vSpec.alphaCutoff,
+      0.85,
+      0,
+      {
+        materialName: 'Mat_Vine_Leaves',
+        translucency: Math.max(0.38, shadingSpec.translucency),
+        rimLight: Math.max(0.28, shadingSpec.rimLight),
+        shadowShift: Math.max(0.42, shadingSpec.shadowShift),
+        topWarmth: Math.max(0.42, shadingSpec.topWarmth),
+        shadowFrom: vSpec.leafTintInner,
+        keepNormal: true,
+        roughness: 0.72,
+        paintedLight: 0.16,
+        emissiveFloor: 0.08,
+      },
+    )
+    const u = mat.userData?.leafUniforms as Record<string, { value: number }> | undefined
+    if (u?.uTexRecolor) u.uTexRecolor.value = 0
+    return mat
+  }
+  const mat = new MeshStandardMaterial({
+    map: getVineTexture('vine-leaves-2x2'),
+    alphaTest: vSpec.alphaCutoff,
+    side: DoubleSide,
+    vertexColors: true,
+    roughness: 0.64,
+    metalness: 0,
+    emissive: new Color('#183410'),
+    emissiveIntensity: 0.22,
+  })
+  mat.name = 'Mat_Vine_Leaves'
+  return mat
 }
 
 export interface BuildTreeOptions {
@@ -825,17 +862,7 @@ export function buildTree(
     stats.triangles += meshTriCount(vineRes.stemGeometry)
 
     if (vineRes.leafGeometry) {
-      vineLeafMat = trackMat(new MeshStandardMaterial({
-        map: getVineTexture('vine-leaves-2x2'),
-        alphaTest: vSpec.alphaCutoff,
-        side: DoubleSide,
-        vertexColors: true,
-        roughness: 0.64,
-        metalness: 0,
-        emissive: new Color('#183410'),
-        emissiveIntensity: 0.22,
-      }))
-      vineLeafMat.name = 'Mat_Vine_Leaves'
+      vineLeafMat = trackMat(createVineLeafMaterial(vSpec, sh))
       vineLeafMesh = new Mesh(vineRes.leafGeometry, vineLeafMat)
       vineLeafMesh.name = 'Vine leaves'
       vineLeafMesh.userData.role = 'foliage'
@@ -999,7 +1026,11 @@ export function buildTree(
       if (nextSpec.kind === 'vine') {
         const curV = currentSpec.vine ?? defaultVine
         const nextV = nextSpec.vine ?? defaultVine
-        if (nextV.hostKind !== curV.hostKind || nextV.hostSeed !== curV.hostSeed) return false
+        if (
+          nextV.hostKind !== curV.hostKind
+          || nextV.hostSeed !== curV.hostSeed
+          || (nextV.style === 'ivy-cascade') !== (curV.style === 'ivy-cascade')
+        ) return false
       }
       if (nextSpec.kind !== 'broadleaf' && hasLeafEdits(nextSpec.leafEdits)) return false
       if (spec.kind === 'broadleaf' && (!leafPlacementCache || nextSpec.leaves.cardType !== currentSpec.leaves.cardType)) {
@@ -1268,17 +1299,7 @@ export function buildTree(
             swapMeshGeometry(vineLeafMesh, vineRes.leafGeometry)
           } else {
             if (!vineLeafMat) {
-              vineLeafMat = trackMat(new MeshStandardMaterial({
-                map: getVineTexture('vine-leaves-2x2'),
-                alphaTest: vSpec.alphaCutoff,
-                side: DoubleSide,
-                vertexColors: true,
-                roughness: 0.64,
-                metalness: 0,
-                emissive: new Color('#183410'),
-                emissiveIntensity: 0.22,
-              }))
-              vineLeafMat.name = 'Mat_Vine_Leaves'
+              vineLeafMat = trackMat(createVineLeafMaterial(vSpec, nextSpec.shading))
             }
             const lm = new Mesh(vineRes.leafGeometry, vineLeafMat)
             lm.name = 'Vine leaves'
@@ -1379,6 +1400,9 @@ export function buildTree(
         || (nextSpec.kind === 'underwater' && (
           (nextSpec.underwater ?? defaultUnderwater).morph !== (currentSpec.underwater ?? defaultUnderwater).morph
           || (nextSpec.underwater ?? defaultUnderwater).baseStyle !== (currentSpec.underwater ?? defaultUnderwater).baseStyle
+        ))
+        || (nextSpec.kind === 'vine' && (
+          ((nextSpec.vine ?? defaultVine).style === 'ivy-cascade') !== ((currentSpec.vine ?? defaultVine).style === 'ivy-cascade')
         ))
         || (spec.kind === 'broadleaf' && (!leafPlacementCache || nextSpec.leaves.cardType !== currentSpec.leaves.cardType))
       ) {
@@ -1586,17 +1610,7 @@ export function buildTree(
         addCloneMesh(vineRes.stemGeometry, vineStemMat, 'Vine stems', 'wood')
         if (vineRes.leafGeometry) {
           if (!vineLeafMat) {
-            vineLeafMat = trackMat(new MeshStandardMaterial({
-              map: getVineTexture('vine-leaves-2x2'),
-              alphaTest: vSpec.alphaCutoff,
-              side: DoubleSide,
-              vertexColors: true,
-              roughness: 0.64,
-              metalness: 0,
-              emissive: new Color('#183410'),
-              emissiveIntensity: 0.22,
-            }))
-            vineLeafMat.name = 'Mat_Vine_Leaves'
+            vineLeafMat = trackMat(createVineLeafMaterial(vSpec, nextSpec.shading))
           }
           const lm = addCloneMesh(vineRes.leafGeometry, vineLeafMat, 'Vine leaves', 'foliage')
           lm.receiveShadow = false

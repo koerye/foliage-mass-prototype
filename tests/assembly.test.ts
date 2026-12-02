@@ -1,8 +1,8 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Box3, Group, InstancedMesh, Material, Mesh, MeshStandardMaterial, Texture, Vector3 } from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
-// @ts-expect-error ESM fixture builder without .d.ts
-import { buildFixtureMap } from '../scripts/e2e/generate_fixtures.mjs'
 import { buildMeadowBirchStructure } from '../src/assembly/birch-structure'
 import { buildAssemblyItem, buildAssemblyTreeAsset, type AssemblySharedTextures } from '../src/assembly/builder'
 import {
@@ -12,13 +12,13 @@ import { defaultGrassBrushOptions, MAX_GRASS_CLUSTERS, PaintedGrassLayer, syncGr
 import { buildAssemblyGround, groundPathStrengthAt } from '../src/assembly/ground'
 import { defaultTerrainBrushOptions } from '../src/assembly/terrain-brush'
 import {
-  buildBirchMeadowCase, buildVineRockCase, buildVineTreeCase, buildVineWallCase,
+  buildBirchMeadowCase, buildVineManorFacadeCase, buildVineRockCase, buildVineTreeCase, buildVineWallCase,
   builtInAssemblyCases, curatedAssemblyAssets,
 } from '../src/assembly/showcases'
 import {
   blankAssemblyScene, createGlbHostItem, createRockC2Item, createRockItem, createWallHostItem,
   defaultGrassRvtSpec, defaultPolyCRockSpec, defaultWallHostSpec, detectImportedAssetJson,
-  parseAssemblyReference, parseAssemblyScene, parseGrassRvt, type GrassPaintCluster, type PolyCRockSpec,
+  parseAssemblyReference, parseAssemblyScene, parseGrassRvt, parseWallHostSpec, type GrassPaintCluster, type PolyCRockSpec,
 } from '../src/assembly/spec'
 import { createAssemblySceneStore } from '../src/assembly/store'
 import {
@@ -31,6 +31,7 @@ import type { StorageLike } from '../src/studio/preset-store'
 import { createTextureRegistry } from '../src/studio/texture-slots'
 import { buildTree } from '../src/tree/assemble'
 import { buildHostMeshIndexFromObject } from '../src/tree/vine-host'
+import { buildTimberFacadeHost } from '../src/tree/vine-wall'
 import { defaultLeafNormalEdit, parseTreeSpec, presetSpec, type TreeSpec } from '../src/tree/spec'
 
 function dummySharedTextures(): AssemblySharedTextures {
@@ -54,13 +55,14 @@ function memoryStorage(): StorageLike {
 describe('Scene Assembly Studio — schema, showcases, ground, builder & store', () => {
   it('builds the user-saved reference diorama case 1 completely and round-trips through parseAssemblyScene', async () => {
     const shared = dummySharedTextures()
-    expect(builtInAssemblyCases).toHaveLength(5)
+    expect(builtInAssemblyCases).toHaveLength(6)
     expect(builtInAssemblyCases.map(c => c.id)).toEqual([
       'birch-meadow',
       'underwater-reef',
       'vine-tree',
       'vine-rock',
       'vine-wall',
+      'vine-manor-facade',
     ])
 
     const case1 = buildBirchMeadowCase()
@@ -780,8 +782,9 @@ describe('Scene Assembly Studio — schema, showcases, ground, builder & store',
 
   it('round-trips glb-host, wall-host & hostItemId and strips glbBase64 from localStorage', async () => {
     clearGlbHostMemoryCache()
-    const fixtures = buildFixtureMap() as Map<string, Uint8Array>
-    const cubeBytes = fixtures.get('valid-cube-embedded.gltf')!
+    const cubeBytes = new Uint8Array(
+      fs.readFileSync(path.resolve(process.cwd(), 'scripts/e2e/fixtures/valid-cube-embedded.gltf')),
+    )
     const cubeBuf = cubeBytes.buffer.slice(cubeBytes.byteOffset, cubeBytes.byteOffset + cubeBytes.byteLength) as ArrayBuffer
     const assetId = 'host-test-cube'
     registerMemoryGlbHost(assetId, 'valid-cube-embedded.gltf', cubeBuf)
@@ -861,7 +864,7 @@ describe('Scene Assembly Studio — schema, showcases, ground, builder & store',
     clearGlbHostMemoryCache()
   })
 
-  it('builds & exports all 3 vine showcases (vine-tree, vine-rock, vine-wall) and preserves GLB host materials + exportIgnore hierarchy', async () => {
+  it('builds & exports all 4 vine showcases (vine-tree, vine-rock, vine-wall, vine-manor-facade) and preserves GLB host materials + exportIgnore hierarchy', async () => {
     const shared = dummySharedTextures()
     const png1x1 = new Uint8Array([
       0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -948,11 +951,16 @@ describe('Scene Assembly Studio — schema, showcases, ground, builder & store',
       expect(names).not.toContain('HelperChild')
       expect(mats).toContain('Mat_Cube_Embedded')
 
-      // 2. Build all 3 showcases in host-first order, export GLB, and reload via GLTFLoader
+      // 2. Build all 4 vine showcases in host-first order, export GLB, and reload via GLTFLoader
       const showcaseBuilders = [
-        { id: 'vine-tree', scene: buildVineTreeCase(), expectMat: 'Mat_Tree_Bark' },
-        { id: 'vine-rock', scene: buildVineRockCase(), expectMat: 'Mat_RockC2' },
-        { id: 'vine-wall', scene: buildVineWallCase(), expectMat: 'Mat_Wall_Stone' },
+        { id: 'vine-tree', scene: buildVineTreeCase(), expectMats: ['Mat_Tree_Bark'] },
+        { id: 'vine-rock', scene: buildVineRockCase(), expectMats: ['Mat_RockC2'] },
+        { id: 'vine-wall', scene: buildVineWallCase(), expectMats: ['Mat_Wall_Stone'] },
+        {
+          id: 'vine-manor-facade',
+          scene: buildVineManorFacadeCase(),
+          expectMats: ['Mat_Facade_Plaster', 'Mat_Facade_Timber', 'Mat_Facade_Roof', 'Mat_Facade_Window'],
+        },
       ]
 
       for (const entry of showcaseBuilders) {
@@ -983,7 +991,9 @@ describe('Scene Assembly Studio — schema, showcases, ground, builder & store',
         const glbInfo = inspectGlbExport(exportRoot, { mode: 'merged', excludeDecorations: true })
         expect(glbInfo.materials).toContain('Mat_Vine_Stem')
         expect(glbInfo.materials).toContain('Mat_Vine_Leaves')
-        expect(glbInfo.materials.some(m => m.startsWith(entry.expectMat))).toBe(true)
+        for (const prefix of entry.expectMats) {
+          expect(glbInfo.materials.some(m => m.startsWith(prefix))).toBe(true)
+        }
 
         const blob = await exportGlb(exportRoot, { mode: 'merged', excludeDecorations: true })
         const reloaded = await new GLTFLoader().parseAsync(await blob.arrayBuffer(), '')
@@ -1005,7 +1015,56 @@ describe('Scene Assembly Studio — schema, showcases, ground, builder & store',
       if (!prevOffscreen) delete g.OffscreenCanvas
       shared.registry.dispose()
     }
-  }, 20000)
+  }, 25000)
+
+  it('builds grounded half-timbered facade host with recessed Gothic window & preserves WallHostStyle round-trip', () => {
+    // WallHostStyle backward compatibility: default masonry omits `style`, timber-facade preserves it
+    const masonryDefault = defaultWallHostSpec()
+    expect(masonryDefault.style).toBeUndefined()
+    expect(parseWallHostSpec(masonryDefault)).toEqual(masonryDefault)
+    expect(parseWallHostSpec({ ...masonryDefault, style: 'masonry' }).style).toBeUndefined()
+
+    const timberParsed = parseWallHostSpec({ style: 'timber-facade' })
+    expect(timberParsed.style).toBe('timber-facade')
+    expect(timberParsed.width).toBeCloseTo(3.8, 3)
+    expect(timberParsed.height).toBeCloseTo(3.9, 3)
+    expect(timberParsed.thickness).toBeCloseTo(0.50, 3)
+
+    // Timber facade geometry & recessed Gothic window depth discontinuity check
+    const facade = buildTimberFacadeHost()
+    expect(facade.bounds.min.y).toBeCloseTo(0, 4)
+    const center = facade.bounds.getCenter(new Vector3())
+    expect(center.x).toBeCloseTo(0, 3)
+    expect(center.z).toBeCloseTo(0, 3)
+    expect(facade.triangleCount).toBeGreaterThan(1000)
+
+    const meshNames: string[] = []
+    facade.group.traverse(o => {
+      if (o instanceof Mesh) {
+        meshNames.push(o.name)
+        expect(o.userData.isWallHost).toBe(true)
+        expect(o.userData.role).toBe('wall-host')
+        expect(o.userData.kind).toBe('wall-host')
+        expect(o.name).not.toMatch(/stone|rock|pebble|ground|VineWall/i)
+      }
+    })
+    expect(meshNames.sort()).toEqual([
+      'VineFacadePlaster',
+      'VineFacadeRoof',
+      'VineFacadeTimber',
+      'VineFacadeWindow',
+    ])
+
+    // Verify inward raycast detects recessed Gothic window pane (>= 0.055m behind plaster plane)
+    const index = buildHostMeshIndexFromObject(facade.group)
+    const plasterHit = index.raycast(new Vector3(-1.15, 1.50, 1.2), new Vector3(0, 0, -1))
+    const windowHit = index.raycast(new Vector3(0.08, 1.50, 1.2), new Vector3(0, 0, -1))
+    expect(plasterHit).toBeDefined()
+    expect(windowHit).toBeDefined()
+    expect(plasterHit!.point.z - windowHit!.point.z).toBeGreaterThan(0.08)
+
+    facade.dispose()
+  })
 
   it('rejects and rolls back in-memory scene state on QuotaExceededError in mode=local when IndexedDB is unavailable', async () => {
     const quotaStorage: StorageLike = {

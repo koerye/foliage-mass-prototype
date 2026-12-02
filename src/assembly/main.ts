@@ -2441,7 +2441,7 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
       const cat = inferCategoryFromTree(base)
       entries.push({
         key: `plant:${id}`,
-        group: '🪴 攀爬藤蔓（3 套）',
+        group: `🪴 攀爬藤蔓（${vineIds.length} 套）`,
         name: over ? `${presets[id].name} · 已改` : presets[id].name,
         subtitle: '藤蔓 · 攀爬缠绕（支持附着宿主）',
         icon: '🪴',
@@ -2559,7 +2559,7 @@ function buildAllPaletteEntries(): PaletteEntry[] {
         : base.kind === 'underwater'
           ? '🪸 水底植物（海带 / 珊瑚 / 海绵）'
           : base.kind === 'vine'
-            ? '🪴 攀爬藤蔓（3 套）'
+            ? `🪴 攀爬藤蔓（${presetIds.filter(pid => presets[pid].kind === 'vine').length} 套）`
             : base.kind === 'botanical'
               ? '🌱 风格化高精植物库'
               : isTree
@@ -3354,7 +3354,8 @@ async function setItemHost(id: string, nextHostId: string | null | undefined): P
 byId<HTMLButtonElement>('as-host-add-vine-btn').onclick = async () => {
   const host = selectedId ? sceneSpec.items.find(x => x.id === selectedId && isEligibleVineHost(x)) : undefined
   if (!host) return
-  const vineSpec = presetSpec('vine-mixed-creeper')
+  const isTimberFacade = host.kind === 'wall-host' && (host.payload as WallHostSpec).style === 'timber-facade'
+  const vineSpec = presetSpec(isTimberFacade ? 'vine-architectural-ivy' : 'vine-mixed-creeper')
   vineSpec.vine = { ...(vineSpec.vine ?? defaultVine), hostKind: 'none', paths: [] }
   const vineItem = createTreeItem(vineSpec, {
     name: `${host.name} · 攀爬藤蔓`,
@@ -4639,6 +4640,20 @@ Object.assign(window, {
       }
       if (id === 'wall-host') {
         const item = createWallHostItem(defaultWallHostSpec(), { name: '风化砖石老墙', category: 'scene' })
+        return await addAssetItem(item, pos)
+      }
+      if (id === 'timber-facade') {
+        const item = createWallHostItem(
+          defaultWallHostSpec({
+            style: 'timber-facade',
+            name: '欧式半木构山墙',
+            width: 3.8,
+            height: 3.9,
+            thickness: 0.50,
+            seed: 5110,
+          }),
+          { name: '欧式半木构山墙', category: 'scene' },
+        )
         return await addAssetItem(item, pos)
       }
       const curatedHit = curatedAssemblyAssets.find(c => c.id === id)
