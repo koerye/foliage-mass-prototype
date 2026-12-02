@@ -1,10 +1,12 @@
 // Curated reusable diorama assets & built-in Scene Assembly Showcase Case:
 //   1. 林间白桦孤树地块 (birch-meadow — updated to user's saved customized scene)
+import type { AssemblyEcoFilter } from '../ecology'
 import { rockPresetSpec, type RockSpec } from '../rock/spec'
 import { presetSpec, type TreeSpec } from '../tree/spec'
 import case1BirchMeadowRaw from './case1-birch-meadow.json'
 import {
-  createRockItem, createTreeItem, parseAssemblyScene,
+  createRockC2Item, createRockItem, createTreeItem, createWallHostItem, defaultGrassRvtSpec, defaultGroundSpec,
+  defaultPolyCRockSpec, defaultWallHostSpec, parseAssemblyScene,
   type AssemblyCategory, type AssemblyItem, type AssemblySceneSpec,
 } from './spec'
 
@@ -13,6 +15,7 @@ export interface CuratedAssetTemplate {
   name: string
   subtitle: string
   category: AssemblyCategory
+  ecoCategory?: AssemblyEcoFilter
   create: () => AssemblyItem
 }
 
@@ -22,6 +25,7 @@ export interface BuiltInAssemblyCase {
   subtitle: string
   tag: string
   thumbnail?: string
+  ecoCategories?: AssemblyEcoFilter[]
   build: () => AssemblySceneSpec
 }
 
@@ -580,6 +584,39 @@ export const curatedAssemblyAssets: CuratedAssetTemplate[] = [
       category: 'grass',
     }),
   },
+  {
+    id: 'curated-vine-lush',
+    name: '常春藤 · 浓密垂蔓',
+    subtitle: '攀爬藤蔓 · 紧贴宿主 · 瀑布叠叶与卷须',
+    category: 'vine',
+    ecoCategory: 'vine',
+    create: () => createTreeItem(presetSpec('vine-lush-ivy', 5101), {
+      name: '常春藤 · 浓密垂蔓',
+      category: 'vine',
+    }),
+  },
+  {
+    id: 'curated-vine-creeper',
+    name: '花叶交织攀爬藤',
+    subtitle: '攀爬藤蔓 · 翠叶与粉红五瓣小花点缀',
+    category: 'vine',
+    ecoCategory: 'vine',
+    create: () => createTreeItem(presetSpec('vine-mixed-creeper', 5202), {
+      name: '花叶交织攀爬藤',
+      category: 'vine',
+    }),
+  },
+  {
+    id: 'curated-vine-wall-host',
+    name: '风化砖石老墙',
+    subtitle: '攀爬宿主 · 错缝石块 · 阶梯基座与压顶石板',
+    category: 'scene',
+    ecoCategory: 'vine',
+    create: () => createWallHostItem(defaultWallHostSpec({ seed: 4107 }), {
+      name: '风化砖石老墙',
+      category: 'scene',
+    }),
+  },
 ]
 
 // ============================================================================
@@ -590,13 +627,509 @@ export function buildBirchMeadowCase(): AssemblySceneSpec {
   return parseAssemblyScene(case1BirchMeadowRaw)
 }
 
+export function buildUnderwaterReefCase(): AssemblySceneSpec {
+  const kelpTall = presetSpec('underwater-kelp-tall', 4101)
+  const kelpBroad = presetSpec('underwater-kelp-broad', 4102)
+  const kelpSand = presetSpec('underwater-kelp-sand', 4103)
+  const coralPink = presetSpec('underwater-coral-pink', 4202)
+  const coralViolet = presetSpec('underwater-coral-violet', 4203)
+  const coralVermilion = presetSpec('underwater-coral-vermilion', 4204)
+  const coralGreen = presetSpec('underwater-coral-green', 4201)
+  const spongeBlue = presetSpec('underwater-sponge-blue', 4301)
+  const spongeOrange = presetSpec('underwater-sponge-orange', 4302)
+  const spongePurple = presetSpec('underwater-sponge-purple', 4303)
+
+  const rockMain = makePaleMeadowBoulderSpec(9101, false)
+  rockMain.name = '浅海礁石主岩'
+  rockMain.shading = {
+    ...rockMain.shading,
+    baseColor: '#5f6f7c',
+    shadowColor: '#263644',
+    edgeColor: '#92a5b4',
+  }
+  const rockAccent = makePaleMeadowBoulderSpec(9102, true)
+  rockAccent.name = '海床平卧礁石'
+  rockAccent.shading = {
+    ...rockAccent.shading,
+    baseColor: '#6a7882',
+    shadowColor: '#2e3c48',
+    edgeColor: '#9eb0bc',
+  }
+
+  return parseAssemblyScene({
+    version: 1,
+    name: '珊瑚海草水底群落',
+    description: '暖沙海床上由带状海草、分枝珊瑚与管状海绵构成的浅海珊瑚礁水底生态展示场景',
+    backdrop: 'underwater',
+    lighting: 'underwater',
+    wind: true,
+    cameraPreset: 'illustration',
+    ground: defaultGroundSpec({
+      style: 'diorama-meadow',
+      size: 6.4,
+      thickness: 0.24,
+      grassColor: '#d9b574',
+      grassHighlight: '#f3d89c',
+      grassShadow: '#8c6b42',
+      pathLayout: 'none',
+      seed: 3042,
+      builtInTurf: false,
+    }),
+    rvt: defaultGrassRvtSpec({ mode: 'off' }),
+    items: [
+      createTreeItem(kelpTall, {
+        id: 'reef-kelp-rear-left',
+        name: '高挑带状海带丛',
+        category: 'aquatic',
+        position: [-1.85, 0, -1.45],
+        rotation: [0, 0.35, 0],
+        scale: [1.55, 1.65, 1.55],
+      }),
+      createTreeItem(kelpBroad, {
+        id: 'reef-kelp-rear-right',
+        name: '阔叶波纹海带丛',
+        category: 'aquatic',
+        position: [1.85, 0, -1.25],
+        rotation: [0, -0.45, 0],
+        scale: [1.45, 1.50, 1.45],
+      }),
+      createTreeItem(kelpSand, {
+        id: 'reef-kelp-sand-left',
+        name: '金沙丘海草簇',
+        category: 'aquatic',
+        position: [-1.65, 0, 1.05],
+        rotation: [0, 0.55, 0],
+        scale: [1.30, 1.30, 1.30],
+      }),
+      createTreeItem(coralPink, {
+        id: 'reef-coral-pink-hero',
+        name: '主景珊瑚粉枝',
+        category: 'aquatic',
+        position: [-0.10, 0, -0.25],
+        rotation: [0, 0.15, 0],
+        scale: [1.60, 1.60, 1.60],
+      }),
+      createTreeItem(coralViolet, {
+        id: 'reef-coral-violet',
+        name: '紫罗兰鹿角珊瑚',
+        category: 'aquatic',
+        position: [-1.35, 0, -0.35],
+        rotation: [0, 0.55, 0],
+        scale: [1.35, 1.35, 1.35],
+      }),
+      createTreeItem(coralVermilion, {
+        id: 'reef-coral-vermilion',
+        name: '朱红密枝珊瑚',
+        category: 'aquatic',
+        position: [1.35, 0, -0.10],
+        rotation: [0, -0.42, 0],
+        scale: [1.38, 1.38, 1.38],
+      }),
+      createTreeItem(coralGreen, {
+        id: 'reef-coral-green',
+        name: '翠绿分枝珊瑚',
+        category: 'aquatic',
+        position: [0.65, 0, -1.35],
+        rotation: [0, -0.20, 0],
+        scale: [1.42, 1.42, 1.42],
+      }),
+      createTreeItem(spongeBlue, {
+        id: 'reef-sponge-blue',
+        name: '蔚蓝管状海绵簇',
+        category: 'aquatic',
+        position: [0.85, 0, 1.15],
+        rotation: [0, -0.32, 0],
+        scale: [1.40, 1.40, 1.40],
+      }),
+      createTreeItem(spongeOrange, {
+        id: 'reef-sponge-orange',
+        name: '暖橙管状海绵簇',
+        category: 'aquatic',
+        position: [-0.55, 0, 1.25],
+        rotation: [0, 0.25, 0],
+        scale: [1.32, 1.32, 1.32],
+      }),
+      createTreeItem(spongePurple, {
+        id: 'reef-sponge-purple',
+        name: '紫晶管状海绵簇',
+        category: 'aquatic',
+        position: [1.95, 0, 0.95],
+        rotation: [0, -0.75, 0],
+        scale: [1.26, 1.26, 1.26],
+      }),
+      createRockItem(rockMain, {
+        id: 'reef-rock-rear',
+        name: '浅海礁石主岩',
+        position: [-0.75, 0, -1.65],
+        rotation: [0, 0.42, 0],
+        scale: [1.10, 1.00, 1.05],
+      }),
+      createRockItem(rockAccent, {
+        id: 'reef-rock-front',
+        name: '海床平卧礁石',
+        position: [0.20, 0, 1.85],
+        rotation: [0, -0.28, 0],
+        scale: [1.05, 0.85, 0.95],
+      }),
+    ],
+  })
+}
+
+export function makeVineHeroTreeSpec(seed = 5201): TreeSpec {
+  const s = presetSpec('broadleaf-open', seed)
+  s.name = '盘根暖棕古树'
+  s.trunk = {
+    ...s.trunk,
+    height: 5.2,
+    radius: 0.42,
+    taper: 1.05,
+    flare: 0.95,
+    flareLobes: 6,
+    flareHeight: 1.05,
+    surfaceRoots: 6,
+    wobble: 0.16,
+    lean: 0.08,
+    gnarl: 0.32,
+    forkHeight: 0.62,
+    barkColor: '#69472b',
+    barkDetail: 0.72,
+    barkRootAO: 0.42,
+    barkMoss: 0.18,
+    barkMossColor: '#4a6e32',
+    barkStyle: 'driftwood',
+  }
+  s.crown = {
+    ...s.crown,
+    base: 0.56,
+    top: 1.06,
+    width: 1.55,
+    canopyLift: 0.24,
+  }
+  s.branches = {
+    ...s.branches,
+    count: 5,
+    reach: 0.56,
+    childCount: 2,
+  }
+  s.leaves = {
+    ...s.leaves,
+    clumpFill: 0.72,
+    tintInner: '#285c30',
+    tintOuter: '#6fb54b',
+  }
+  s.shading = {
+    ...s.shading,
+    leafStyle: 'painted',
+    colorMass: 0.85,
+  }
+  return s
+}
+
+export function buildVineTreeCase(): AssemblySceneSpec {
+  const hostTree = makeVineHeroTreeSpec(5201)
+  const vineSpec = presetSpec('vine-mixed-creeper', 5202)
+  vineSpec.name = '古树盘根攀爬藤'
+  vineSpec.vine = {
+    ...vineSpec.vine!,
+    hostKind: 'none',
+    strandCount: 5,
+    stemRadius: 0.025,
+    tipTaper: 0.26,
+    stemTwist: 0.84,
+    wrapTightness: 0.92,
+    surfaceClearance: 0.36,
+    tendrilCount: 8,
+    leafSparsity: 0.12,
+    leafSize: 0.15,
+    clumpiness: 0.78,
+    flowerDensity: 0.24,
+    flowerSize: 0.095,
+    flowerColor: '#e8487c',
+    flowerCenterColor: '#ffd44d',
+    stemColorBase: '#355c24',
+    stemColorTip: '#7dc744',
+    leafTintInner: '#2e6b34',
+    leafTintOuter: '#d9f298',
+  }
+
+  return parseAssemblyScene({
+    version: 1,
+    name: '古树盘根缠藤',
+    description: '暖棕宽根古树与多股盘绕攀爬藤蔓、错落翠绿叶簇与洋红小花点缀（对照参考风格图）',
+    backdrop: 'diorama-dark',
+    lighting: 'ghibli',
+    wind: true,
+    cameraPreset: 'illustration',
+    ground: defaultGroundSpec({
+      style: 'diorama-meadow',
+      size: 6.2,
+      thickness: 0.22,
+      grassColor: '#365838',
+      grassHighlight: '#5f8a48',
+      grassShadow: '#1e3322',
+      pathLayout: 'none',
+      seed: 5201,
+      builtInTurf: false,
+    }),
+    rvt: defaultGrassRvtSpec({ mode: 'root-blend', strength: 0.85 }),
+    items: [
+      createTreeItem(hostTree, {
+        id: 'vine-tree-host',
+        name: '盘根暖棕古树',
+        category: 'tree',
+        barkStyle: 'driftwood',
+        position: [0, 0, 0],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+      }),
+      createTreeItem(vineSpec, {
+        id: 'vine-tree-creeper',
+        name: '古树盘根攀爬藤',
+        category: 'vine',
+        hostItemId: 'vine-tree-host',
+        position: [0, 0, 0],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+      }),
+      createTreeItem(makeMeadowGrassSpec(5211, true), {
+        id: 'vine-tree-grass-l',
+        name: '根际细草丛左',
+        category: 'grass',
+        position: [-1.15, 0, 0.85],
+        rotation: [0, 0.4, 0],
+        scale: [0.95, 0.95, 0.95],
+      }),
+      createTreeItem(makeMeadowGrassSpec(5212, false), {
+        id: 'vine-tree-grass-r',
+        name: '根际细草丛右',
+        category: 'grass',
+        position: [1.10, 0, 0.78],
+        rotation: [0, -0.5, 0],
+        scale: [0.90, 0.90, 0.90],
+      }),
+      createTreeItem(makeMeadowFlowersSpec('low-white', 5213, 14, 0.72), {
+        id: 'vine-tree-flowers',
+        name: '林下野白花簇',
+        category: 'flower',
+        position: [-0.85, 0, 1.35],
+        rotation: [0, 0.25, 0],
+        scale: [0.85, 0.85, 0.85],
+      }),
+    ],
+  })
+}
+
+export function buildVineRockCase(): AssemblySceneSpec {
+  const rockHost = defaultPolyCRockSpec('terraced-moss-bluff-c2', {
+    seed: 7301,
+    mode: 'photocraft-pbr',
+  })
+  const vineSpec = presetSpec('vine-lush-ivy', 5302)
+  vineSpec.name = '岩壁层叠攀爬藤'
+  vineSpec.vine = {
+    ...vineSpec.vine!,
+    hostKind: 'none',
+    strandCount: 4,
+    stemRadius: 0.020,
+    tipTaper: 0.24,
+    stemTwist: 0.76,
+    wrapTightness: 0.88,
+    surfaceClearance: 0.40,
+    tendrilCount: 8,
+    leafSparsity: 0.16,
+    leafSize: 0.125,
+    clumpiness: 0.78,
+    flowerDensity: 0.18,
+    flowerSize: 0.085,
+  }
+
+  return parseAssemblyScene({
+    version: 1,
+    name: '苍岩层叠爬藤',
+    description: '路线 C2 苔藓层叠方巨岩与顺阶攀缘的常春藤蔓及悬垂卷须',
+    backdrop: 'ghibli',
+    lighting: 'ghibli',
+    wind: true,
+    cameraPreset: 'illustration',
+    ground: defaultGroundSpec({
+      style: 'diorama-path',
+      size: 5.8,
+      thickness: 0.22,
+      pathLayout: 'boulder-trail',
+      seed: 5301,
+      builtInTurf: false,
+    }),
+    rvt: defaultGrassRvtSpec({ mode: 'root-blend', strength: 0.88 }),
+    items: [
+      createRockC2Item(rockHost, {
+        id: 'vine-rock-host',
+        name: '层叠苔藓方巨岩',
+        position: [0, 0, 0],
+        rotation: [0, 0.22, 0],
+        scale: [1.35, 1.35, 1.35],
+      }),
+      createTreeItem(vineSpec, {
+        id: 'vine-rock-creeper',
+        name: '岩壁层叠攀爬藤',
+        category: 'vine',
+        hostItemId: 'vine-rock-host',
+        position: [0, 0, 0],
+        rotation: [0, 0.22, 0],
+        scale: [1.35, 1.35, 1.35],
+      }),
+      createRockC2Item(defaultPolyCRockSpec('limestone-pebble-c2', { seed: 6204, mode: 'shallow-detail' }), {
+        id: 'vine-rock-pebble',
+        name: '岩脚配石',
+        position: [1.55, 0, 1.10],
+        rotation: [0, -0.4, 0],
+        scale: [0.75, 0.75, 0.75],
+      }),
+      createTreeItem(makeMeadowGrassSpec(5311, true), {
+        id: 'vine-rock-grass-1',
+        name: '岩脚青草丛',
+        category: 'grass',
+        position: [-1.45, 0, 1.05],
+        rotation: [0, 0.35, 0],
+        scale: [0.9, 0.9, 0.9],
+      }),
+      createTreeItem(makeMeadowGrassSpec(5312, false), {
+        id: 'vine-rock-grass-2',
+        name: '岩侧草丛',
+        category: 'grass',
+        position: [1.20, 0, -0.95],
+        rotation: [0, -0.45, 0],
+        scale: [0.85, 0.85, 0.85],
+      }),
+    ],
+  })
+}
+
+export function buildVineWallCase(): AssemblySceneSpec {
+  const wallHost = defaultWallHostSpec({
+    name: '风化砖石老墙',
+    width: 3.4,
+    height: 2.6,
+    thickness: 0.45,
+    seed: 4107,
+  })
+  const vineSpec = presetSpec('vine-lush-ivy', 5401)
+  vineSpec.name = '古墙爬山虎'
+  vineSpec.vine = {
+    ...vineSpec.vine!,
+    hostKind: 'none',
+    strandCount: 5,
+    stemRadius: 0.022,
+    tipTaper: 0.25,
+    stemTwist: 0.72,
+    wrapTightness: 0.94,
+    surfaceClearance: 0.36,
+    tendrilCount: 10,
+    leafSparsity: 0.12,
+    leafSize: 0.145,
+    clumpiness: 0.76,
+    flowerDensity: 0.16,
+    flowerSize: 0.085,
+  }
+
+  return parseAssemblyScene({
+    version: 1,
+    name: '古墙爬山虎',
+    description: '风化砖石墙体与多股攀墙爬山虎藤蔓，自基座向上攀爬并垂悬于压顶石板边缘',
+    backdrop: 'ghibli',
+    lighting: 'ghibli',
+    wind: true,
+    cameraPreset: 'illustration',
+    ground: defaultGroundSpec({
+      style: 'diorama-meadow',
+      size: 6.0,
+      thickness: 0.22,
+      pathLayout: 'none',
+      seed: 5401,
+      builtInTurf: false,
+    }),
+    rvt: defaultGrassRvtSpec({ mode: 'root-blend', strength: 0.88 }),
+    items: [
+      createWallHostItem(wallHost, {
+        id: 'vine-wall-host',
+        name: '风化砖石老墙',
+        category: 'scene',
+        position: [0, 0, 0],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+      }),
+      createTreeItem(vineSpec, {
+        id: 'vine-wall-creeper',
+        name: '古墙爬山虎',
+        category: 'vine',
+        hostItemId: 'vine-wall-host',
+        position: [0, 0, 0],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+      }),
+      createTreeItem(makeMeadowGrassSpec(5411, true), {
+        id: 'vine-wall-grass-l',
+        name: '墙角青草左',
+        category: 'grass',
+        position: [-1.45, 0, 0.55],
+        rotation: [0, 0.28, 0],
+        scale: [0.85, 0.85, 0.85],
+      }),
+      createTreeItem(makeMeadowGrassSpec(5412, false), {
+        id: 'vine-wall-grass-r',
+        name: '墙角青草右',
+        category: 'grass',
+        position: [1.45, 0, 0.55],
+        rotation: [0, -0.32, 0],
+        scale: [0.82, 0.82, 0.82],
+      }),
+    ],
+  })
+}
+
 export const builtInAssemblyCases: BuiltInAssemblyCase[] = [
   {
     id: 'birch-meadow',
     name: '林间白桦孤树地块',
     subtitle: '参考图1 · 自定义精修版 · 白桦孤树 · 林下灌丛 · 冷灰石组 · 手绘地形 · 772 簇刷草',
     tag: '12 资产 · 参考案例1',
+    thumbnail: './showcases/scene-birch-meadow.jpg',
     build: buildBirchMeadowCase,
+  },
+  {
+    id: 'underwater-reef',
+    name: '珊瑚海草水底群落',
+    subtitle: '水底生态 · 暖沙海床 · 带状海草 · 多彩分枝珊瑚 · 管状海绵 · 礁石群落',
+    tag: '12 资产 · 水底生态',
+    thumbnail: './showcases/scene-underwater-reef.jpg',
+    ecoCategories: ['aquatic', 'rock'],
+    build: buildUnderwaterReefCase,
+  },
+  {
+    id: 'vine-tree',
+    name: '古树盘根缠藤',
+    subtitle: '藤蔓生态 · 盘根暖棕古树 · 多股缠绕藤蔓与花叶簇',
+    tag: '5 资产 · 树木缠藤',
+    thumbnail: './showcases/scene-vine-tree.jpg',
+    ecoCategories: ['vine', 'forest'],
+    build: buildVineTreeCase,
+  },
+  {
+    id: 'vine-rock',
+    name: '苍岩层叠爬藤',
+    subtitle: '藤蔓生态 · C2 苔藓层叠方巨岩 · 贴岩攀缘藤蔓与卷须',
+    tag: '5 资产 · 石头爬藤',
+    thumbnail: './showcases/scene-vine-rock.jpg',
+    ecoCategories: ['vine', 'rock'],
+    build: buildVineRockCase,
+  },
+  {
+    id: 'vine-wall',
+    name: '古墙爬山虎',
+    subtitle: '藤蔓生态 · 风化砖石老墙 · 多股爬墙藤蔓与压顶垂蔓',
+    tag: '4 资产 · 爬墙藤蔓',
+    thumbnail: './showcases/scene-vine-wall.jpg',
+    ecoCategories: ['vine'],
+    build: buildVineWallCase,
   },
 ]
 

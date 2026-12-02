@@ -50,6 +50,7 @@ export interface DesktopApi {
   openDataFolder(): Promise<void>
   openPopoutWindow(route: string): Promise<void>
   copyMcpConfig(): Promise<string>
+  selectBlenderExecutable?(): Promise<{ canceled: boolean; filePath?: string }>
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {

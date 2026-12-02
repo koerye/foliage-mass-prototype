@@ -485,7 +485,7 @@ function sanitizeMatToken(raw: string): string {
 
 /** Derives a clear, semantic material slot name (bark, foliage, flowers, grass, stems, other)
  *  so merged multi-material GLBs open with crystal-clear slots in Blender/Unity/Unreal. */
-function semanticMaterialName(mesh: Mesh, mat: Material): string {
+export function semanticMaterialName(mesh: Mesh, mat: Material): string {
   const mName = (mesh.name || '').toLowerCase()
   const matName = (mat.name || '').toLowerCase()
   const mapName = mat instanceof MeshStandardMaterial && mat.map?.name ? sanitizeMatToken(mat.map.name) : ''
@@ -493,6 +493,18 @@ function semanticMaterialName(mesh: Mesh, mat: Material): string {
     ? sanitizeMatToken((mat.userData.barkMap as { name: string }).name)
     : ''
 
+  if (mName.includes('underwater kelp') || matName === 'mat_underwater_kelp' || matName === 'underwaterkelp') return 'Mat_Underwater_Kelp'
+  if (mName.includes('underwater coral') || matName === 'mat_underwater_coral' || matName === 'underwatercoral') return 'Mat_Underwater_Coral'
+  if (mName.includes('underwater sponge') || matName === 'mat_underwater_sponge' || matName === 'underwatersponge') return 'Mat_Underwater_Sponge'
+  if (mName.includes('underwater base') || matName === 'mat_underwater_base' || matName === 'underwaterbase') return 'Mat_Underwater_Base'
+  if (mName.includes('underwater seagrass') || matName === 'mat_underwater_seagrass' || matName === 'underwaterseagrass') return 'Mat_Underwater_Seagrass'
+  if (mName.includes('vine stem') || matName === 'mat_vine_stem' || matName === 'vinestem') return 'Mat_Vine_Stem'
+  if (mName.includes('vine leaves') || mName.includes('vine leaf') || matName === 'mat_vine_leaves' || matName === 'vineleaves') return 'Mat_Vine_Leaves'
+  if (mName.includes('vine flowers') || mName.includes('vine flower') || matName === 'mat_vine_flowers' || matName === 'vineflowers') return 'Mat_Vine_Flowers'
+  if (matName === 'mat_wall_stone' || mName.includes('vinewall') || mName.includes('wall stone')) return 'Mat_Wall_Stone'
+  if (mesh.userData?.isGlbHost === true) {
+    return mat.name && mat.name.trim() ? mat.name.trim() : `Mat_GlbHost_${sanitizeMatToken(mesh.name || 'Mesh')}`
+  }
   if (mName.includes('lotus petal') || matName === 'lotuspetals') return 'Mat_Lotus_Petals'
   if (mName.includes('lotus center') || matName === 'lotuscenters') return 'Mat_Lotus_Center'
   if (mName.includes('lotus leaf') || mName.includes('lotus leaves') || matName === 'lotusleaves') return 'Mat_Lotus_Leaves'
@@ -517,7 +529,7 @@ function semanticMaterialName(mesh: Mesh, mat: Material): string {
   if (mName.includes('leaf') || matName.includes('leaf') || mesh.userData?.role === 'foliage') {
     return mapName ? `Mat_Foliage_${mapName}` : 'Mat_Foliage_Leaves'
   }
-  if (mat.name && mat.name.startsWith('Mat_RockC2_')) return mat.name
+  if (mat.name && (mat.name.startsWith('Mat_RockC2_') || mat.name.startsWith('Mat_'))) return mat.name
   if (mName.includes('rock') || matName.includes('rock')) return 'Mat_Stylized_Rock'
   return `Mat_Other_${sanitizeMatToken(mat.name || mesh.name || 'Mesh')}`
 }
@@ -584,8 +596,13 @@ function isEffectivelyVisible(node: Object3D, root: Object3D): boolean {
   return true
 }
 
-function isExportIgnoredMesh(node: Mesh): boolean {
-  if (node.userData?.exportIgnore === true) return true
+function isExportIgnoredMesh(node: Mesh, root?: Object3D): boolean {
+  let cur: Object3D | null = node
+  while (cur) {
+    if (cur.userData?.exportIgnore === true) return true
+    if (cur === root) break
+    cur = cur.parent
+  }
   if (node.name === 'StudioShadowFloor') return true
   const mats = Array.isArray(node.material) ? node.material : [node.material]
   if (mats.length > 0 && mats.every(m => m instanceof ShadowMaterial)) return true
@@ -593,11 +610,17 @@ function isExportIgnoredMesh(node: Mesh): boolean {
 }
 
 function isDecorativeNode(node: Object3D, root: Object3D, hasTree: boolean): boolean {
-  // Never classify the scene diorama base or explicit user-placed Scene Assembly hero rocks as tree decorations
+  // Never classify the scene diorama base, explicit user-placed Scene Assembly hero rocks, or integral underwater plant parts as tree decorations
   let pCheck: Object3D | null = node
-  while (pCheck && pCheck !== root) {
+  while (pCheck) {
     if (pCheck.userData?.isGround === true && pCheck.userData?.exportIgnore !== true) return false
+    if ((pCheck.userData?.spec as { kind?: string } | undefined)?.kind === 'underwater') return false
+    if ((pCheck.userData?.spec as { kind?: string } | undefined)?.kind === 'vine') return false
+    if (pCheck.userData?.isWallHost === true || pCheck.userData?.role === 'wall-host' || pCheck.userData?.kind === 'wall-host') return false
+    if (pCheck.userData?.isGlbHost === true || pCheck.userData?.isPreviewHost === true) return false
+    if (pCheck.userData?.assemblyKind === 'glb-host' || pCheck.userData?.assemblyKind === 'wall-host') return false
     if (pCheck.userData?.assemblyItemId && (pCheck.userData?.assemblyCategory === 'rock' || (pCheck.userData?.spec as { preset?: string } | undefined)?.preset)) return false
+    if (pCheck === root) break
     pCheck = pCheck.parent
   }
   const check = (o: Object3D): boolean => {
@@ -828,8 +851,14 @@ function mergeEntriesIntoSingleMesh(entries: MergeEntry[], name: string): Mesh {
   const matList: Material[] = []
   const matIndexMap = new Map<Material, number>()
   const buckets: MergeEntry[][] = []
+  const nonEmptyEntries = entries.filter(e => {
+    const pos = e.geometry.getAttribute('position')
+    if (!pos || pos.count === 0) return false
+    if (e.geometry.index && e.geometry.index.count === 0) return false
+    return true
+  })
 
-  for (const e of entries) {
+  for (const e of nonEmptyEntries) {
     let idx = matIndexMap.get(e.material)
     if (idx === undefined) {
       idx = matList.length
@@ -846,7 +875,7 @@ function mergeEntriesIntoSingleMesh(entries: MergeEntry[], name: string): Mesh {
   let anyUv1 = false
   let anyColor = false
   let anyTangent = false
-  for (const e of entries) {
+  for (const e of nonEmptyEntries) {
     const pos = e.geometry.getAttribute('position')
     if (!pos) continue
     totalVerts += pos.count
@@ -990,11 +1019,21 @@ function mergeEntriesIntoSingleMesh(entries: MergeEntry[], name: string): Mesh {
 
       const idxAttr = e.geometry.index
       if (idxAttr) {
-        const ic = idxAttr.count
+        const ic = idxAttr.count - (idxAttr.count % 3)
         for (let i = 0; i < ic; i += 3) {
-          const a = baseVertex + idxAttr.getX(i)
-          const b = baseVertex + idxAttr.getX(i + 1)
-          const c = baseVertex + idxAttr.getX(i + 2)
+          const ia = idxAttr.getX(i)
+          const ib = idxAttr.getX(i + 1)
+          const icIdx = idxAttr.getX(i + 2)
+          if (
+            !Number.isInteger(ia) || !Number.isInteger(ib) || !Number.isInteger(icIdx) ||
+            ia < 0 || ib < 0 || icIdx < 0 ||
+            ia >= count || ib >= count || icIdx >= count
+          ) {
+            continue
+          }
+          const a = baseVertex + ia
+          const b = baseVertex + ib
+          const c = baseVertex + icIdx
           if (e.flipWinding) {
             indices[iCursor++] = a; indices[iCursor++] = c; indices[iCursor++] = b
           } else {
@@ -1002,7 +1041,8 @@ function mergeEntriesIntoSingleMesh(entries: MergeEntry[], name: string): Mesh {
           }
         }
       } else {
-        for (let i = 0; i < count; i += 3) {
+        const vc = count - (count % 3)
+        for (let i = 0; i < vc; i += 3) {
           const a = baseVertex + i
           const b = baseVertex + i + 1
           const c = baseVertex + i + 2
@@ -1019,13 +1059,14 @@ function mergeEntriesIntoSingleMesh(entries: MergeEntry[], name: string): Mesh {
     if (groupCount > 0) geo.addGroup(groupStart, groupCount, mIdx)
   }
 
+  const finalIndices = iCursor === indices.length ? indices : indices.slice(0, iCursor)
   geo.setAttribute('position', new BufferAttribute(positions, 3))
   geo.setAttribute('normal', new BufferAttribute(normals, 3))
   if (colors) geo.setAttribute('color', new BufferAttribute(colors, 3, true))
   if (uvs) geo.setAttribute('uv', new BufferAttribute(uvs, 2))
   if (uv1s) geo.setAttribute('uv1', new BufferAttribute(uv1s, 2))
   if (tangents) geo.setAttribute('tangent', new BufferAttribute(tangents, 4))
-  geo.setIndex(new BufferAttribute(indices, 1))
+  geo.setIndex(new BufferAttribute(finalIndices, 1))
   geo.computeBoundingBox()
   geo.computeBoundingSphere()
 
@@ -1249,7 +1290,7 @@ async function prebakeSculptedBarkMapsAsync(
 
   root.traverse(node => {
     if (!(node instanceof Mesh) || seen.has(node.geometry)) return
-    if (!isEffectivelyVisible(node, root) || isExportIgnoredMesh(node)) return
+    if (!isEffectivelyVisible(node, root) || isExportIgnoredMesh(node, root)) return
     if (excludeDecorations && isDecorativeNode(node, root, hasTree)) return
     const info = getSculptBakeInfo(node)
     if (!info) return
@@ -1310,7 +1351,7 @@ function prepareGlbSceneInternal(
     const pt = new Vector3()
     root.traverse(node => {
       if (!(node instanceof Mesh)) return
-      if (!isEffectivelyVisible(node, root) || isExportIgnoredMesh(node)) return
+      if (!isEffectivelyVisible(node, root) || isExportIgnoredMesh(node, root)) return
       if (excludeDecorations && isDecorativeNode(node, root, hasTree)) return
       const pos = node.geometry.getAttribute('position')
       if (!pos) return
@@ -1423,7 +1464,7 @@ function prepareGlbSceneInternal(
 
     root.traverse(node => {
       if (!(node instanceof Mesh)) return
-      if (!isEffectivelyVisible(node, root) || isExportIgnoredMesh(node)) return
+      if (!isEffectivelyVisible(node, root) || isExportIgnoredMesh(node, root)) return
       if (excludeDecorations && isDecorativeNode(node, root, hasTree)) return
       const relMatrix = invRoot.clone().multiply(node.matrixWorld)
       const normalMatrix = new Matrix3().getNormalMatrix(relMatrix)
@@ -1439,14 +1480,20 @@ function prepareGlbSceneInternal(
         const grassRes = maybeBakeGrassMaterial(node, bakedInst, rawMat, barkMat)
         const windUv1 = exportWindUv ? synthesizeWindUv1(bakedInst, node, relMatrix, windYMin, windHeightSpan) : undefined
         const geo = cleanGeometry(bakedInst, grassRes.normalizedColors, windUv1)
+        const geoPos = geo.getAttribute('position')
+        if (!geoPos || geoPos.count === 0) return
         entries.push({ geometry: geo, material: grassRes.material, matrix: relMatrix, normalMatrix, flipWinding })
         return
       }
 
       const windUv1 = exportWindUv ? synthesizeWindUv1(node.geometry, node, relMatrix, windYMin, windHeightSpan) : undefined
+      const nodePos = node.geometry?.getAttribute('position')
+      if (!nodePos || nodePos.count === 0) return
+      if (node.geometry.index && node.geometry.index.count === 0) return
 
       if (Array.isArray(node.material) && node.geometry.groups.length > 0) {
         for (const g of node.geometry.groups) {
+          if (g.count <= 0) continue
           const rawMat = node.material[g.materialIndex ?? 0]
           if (!rawMat) continue
           const { material: barkMat, hasProceduralColorMap } = maybeAttachBakedNormal(node, rawMat, deduper.get(node, rawMat, true))
@@ -1457,6 +1504,8 @@ function prepareGlbSceneInternal(
             : undefined)
           const cleanAll = cleanGeometry(node.geometry, bakedCol, windUv1)
           const sub = sliceGeometryGroup(cleanAll, g.start, g.count)
+          const subPos = sub.getAttribute('position')
+          if (!subPos || subPos.count === 0) continue
           entries.push({ geometry: sub, material: grassRes.material, matrix: relMatrix, normalMatrix, flipWinding })
         }
       } else {
@@ -1469,16 +1518,24 @@ function prepareGlbSceneInternal(
           ? bakeBarkMossToColorAttr(node.geometry, barkBake.u, node.matrixWorld, barkBake.includeMoss, hasProceduralColorMap)
           : undefined)
         const geo = cleanGeometry(node.geometry, bakedCol, windUv1)
+        const geoPos = geo.getAttribute('position')
+        if (!geoPos || geoPos.count === 0) return
         entries.push({ geometry: geo, material: grassRes.material, matrix: relMatrix, normalMatrix, flipWinding })
       }
     })
 
+    const validEntries = entries.filter(e => {
+      const pos = e.geometry.getAttribute('position')
+      if (!pos || pos.count === 0) return false
+      if (e.geometry.index && e.geometry.index.count === 0) return false
+      return true
+    })
     const outRoot = new Group()
     outRoot.name = root.name || 'Vegetation_Merged'
     outRoot.userData = copyUserData(root.userData, false)
-    if (entries.length > 0) {
+    if (validEntries.length > 0) {
       const mergedName = (root.name || 'Vegetation').replace(/^Vegetation Studio(?:\s+AI)?\s*\/\s*/i, '').trim() || 'Vegetation'
-      outRoot.add(mergeEntriesIntoSingleMesh(entries, mergedName))
+      outRoot.add(mergeEntriesIntoSingleMesh(validEntries, mergedName))
     }
     return outRoot
   }
@@ -1489,7 +1546,8 @@ function prepareGlbSceneInternal(
   const geometryCache = new Map<BufferGeometry, BufferGeometry>()
   const cloneNode = (node: Object3D, isRoot: boolean): Object3D | undefined => {
     if (!isRoot && !node.visible) return undefined
-    if (!isRoot && node instanceof Mesh && isExportIgnoredMesh(node)) return undefined
+    if (!isRoot && node.userData?.exportIgnore === true) return undefined
+    if (!isRoot && node instanceof Mesh && isExportIgnoredMesh(node, root)) return undefined
     if (!isRoot && excludeDecorations && isDecorativeNode(node, root, hasTree)) return undefined
     let copy: Object3D
     if (node instanceof Mesh) {
@@ -1498,6 +1556,9 @@ function prepareGlbSceneInternal(
         if (!bakedInst) return undefined
         tempDisposables?.push(bakedInst)
         const rawMat = Array.isArray(node.material) ? node.material[0] : node.material
+        const nodePos = node.geometry?.getAttribute('position')
+        if (!nodePos || nodePos.count === 0) return undefined
+        if (node.geometry.index && node.geometry.index.count === 0) return undefined
         const { material: barkMat } = maybeAttachBakedNormal(node, rawMat, deduper.get(node, rawMat, false))
         const grassRes = maybeBakeGrassMaterial(node, bakedInst, rawMat, barkMat)
         const relMatrix = exportWindUv ? invRoot.clone().multiply(node.matrixWorld) : undefined
@@ -1590,14 +1651,15 @@ export function inspectGlbExport(root: Object3D, options: ExportGlbOptions = {})
 
   root.traverse(node => {
     if (!(node instanceof Mesh)) return
-    if (!isEffectivelyVisible(node, root) || isExportIgnoredMesh(node)) return
+    if (!isEffectivelyVisible(node, root) || isExportIgnoredMesh(node, root)) return
     if (node instanceof InstancedMesh && node.count <= 0) return
+    const pos = node.geometry?.getAttribute('position')
+    if (mode === 'merged' && (!pos || pos.count === 0 || (node.geometry.index && node.geometry.index.count === 0))) return
     if (excludeDecorations && isDecorativeNode(node, root, hasTree)) {
       excludedDecorations++
       return
     }
     keptMeshes++
-    const pos = node.geometry.getAttribute('position')
     const baseTris = node.geometry.index ? Math.round(node.geometry.index.count / 3) : Math.round((pos?.count ?? 0) / 3)
     triangles += node instanceof InstancedMesh ? baseTris * node.count : baseTris
     const mats = Array.isArray(node.material) ? node.material : [node.material]

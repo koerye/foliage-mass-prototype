@@ -1,4 +1,4 @@
-﻿import { BufferAttribute, BufferGeometry, Color, DoubleSide, Group, MathUtils, Mesh, MeshStandardMaterial, type Material, type Object3D, type Texture } from 'three'
+﻿import { BufferAttribute, BufferGeometry, Color, DoubleSide, Group, MathUtils, Mesh, MeshStandardMaterial, Vector2, type Material, type Object3D, type Texture } from 'three'
 import { applyBirchWoodSurface, makeBirchBarkMaterial } from '../assembly/birch-bark'
 import { buildMeadowBirchStructure } from '../assembly/birch-structure'
 import { exportGlb, type ExportGlbOptions } from '../export-glb'
@@ -19,8 +19,14 @@ import { applyCustomLeafNormals, isCustomNormalActive } from './leaf-normals'
 import { buildLotus } from './lotus'
 import { buildPalmFronds, buildPalmWood } from './palm'
 import { buildSkeleton, hasGeometricEdit, hasGlobalBranchOffset, type Skeleton } from './skeleton'
-import type { BarkStyle, TreeSpec } from './spec'
+import { defaultUnderwater, type BarkStyle, type TreeSpec } from './spec'
 import { makeBambooLeafTexture, makeFeatherySprayTexture, makeLotusLeafTexture, makeLotusPetalTexture, makePaintedClusterTexture } from './textures'
+import { buildUnderwater, recolorUnderwaterGeometry } from './underwater'
+import { getUnderwaterBaseTextures, getUnderwaterCoralTextures, getUnderwaterKelpTextures, getUnderwaterSpongeTextures } from './underwater-textures'
+import { buildVine } from './vine'
+import { buildHostMeshIndexFromObject, buildVinePreviewHost, type HostMeshIndex } from './vine-host'
+import { getVineTexture } from './vine-textures'
+import { defaultVine } from './spec'
 import { buildWishingAccents } from './wishing-accents'
 import { buildWood } from './wood'
 import { getBarkHeightField, woodSculptLodParams } from './wood-sculpt'
@@ -212,10 +218,17 @@ function getFallbackLotusPetalTex(fallback: Texture): Texture {
   return fallbackLotusPetalTex
 }
 
+export interface BuildTreeOptions {
+  skeleton?: Skeleton
+  leafTextureOverride?: boolean
+  hostObject?: Object3D
+  hostIndex?: HostMeshIndex
+}
+
 export function buildTree(
   spec: TreeSpec,
   textures: TreeTextures,
-  options: { skeleton?: Skeleton; leafTextureOverride?: boolean } = {},
+  options: BuildTreeOptions = {},
 ) {
   const started = performance.now()
   // Stage 1: Unified Skeleton Provider (free parametric skeleton OR meadow-birch form)
@@ -234,6 +247,36 @@ export function buildTree(
   const bamboo = spec.kind === 'bamboo'
   const lotus = spec.kind === 'lotus'
   const botanical = spec.kind === 'botanical'
+  const underwater = spec.kind === 'underwater'
+  const vine = spec.kind === 'vine'
+  const hasExternalHost = Boolean(options.hostIndex || options.hostObject)
+  let cachedVineHostIndex: HostMeshIndex | undefined = options.hostIndex
+  let cachedVineHostKey: string | undefined
+  const vineHostKeyFor = (s: TreeSpec): string => {
+    const vSpec = s.vine ?? defaultVine
+    return `${vSpec.hostKind}:${vSpec.hostSeed ?? ''}`
+  }
+  const resolveVineHostIndex = (s: TreeSpec): HostMeshIndex | undefined => {
+    if (options.hostIndex) return options.hostIndex
+    if (options.hostObject) {
+      if (!cachedVineHostIndex) {
+        cachedVineHostIndex = buildHostMeshIndexFromObject(options.hostObject)
+      }
+      return cachedVineHostIndex
+    }
+    const nextKey = vineHostKeyFor(s)
+    if (cachedVineHostKey === nextKey) return cachedVineHostIndex
+    cachedVineHostKey = nextKey
+    const vSpec = s.vine ?? defaultVine
+    const preview = buildVinePreviewHost(vSpec.hostKind, vSpec.hostSeed)
+    if (preview) {
+      cachedVineHostIndex = preview.index
+      preview.dispose()
+    } else {
+      cachedVineHostIndex = undefined
+    }
+    return cachedVineHostIndex
+  }
   const makeSkipWood = (s: TreeSpec) => s.optimize.cullHiddenWood
     ? (b: typeof skeleton.branches[number]) => {
       if (b.role === 'trunk' || b.role === 'dead') return false
@@ -279,7 +322,7 @@ export function buildTree(
     : undefined
 
   const buildWoodGeometryFor = (s: TreeSpec): BufferGeometry | undefined => {
-    if (ground || flowerbed || bamboo || lotus || botanical) return undefined
+    if (ground || flowerbed || bamboo || lotus || botanical || underwater || vine) return undefined
     const geo = palm
       ? buildPalmWood(skeleton.trunk, s)
       : buildWood(skeleton.branches, s.trunk, s.seed, {
@@ -362,6 +405,18 @@ export function buildTree(
   let botFlowerMat: MeshStandardMaterial | undefined
   let botCoreMesh: Mesh | undefined
   let botCoreMat: MeshStandardMaterial | undefined
+  let uwPrimaryMesh: Mesh | undefined
+  let uwPrimaryMat: MeshStandardMaterial | undefined
+  let uwBaseMesh: Mesh | undefined
+  let uwBaseMat: MeshStandardMaterial | undefined
+  let uwGrassMesh: Mesh | undefined
+  let uwGrassMat: MeshStandardMaterial | undefined
+  let vineStemMesh: Mesh | undefined
+  let vineStemMat: MeshStandardMaterial | undefined
+  let vineLeafMesh: Mesh | undefined
+  let vineLeafMat: MeshStandardMaterial | undefined
+  let vineFlowerMesh: Mesh | undefined
+  let vineFlowerMat: MeshStandardMaterial | undefined
   let coniferFrondMesh: Mesh | undefined
   let coniferFrondMat: MeshStandardMaterial | undefined
   let flowerOverlayMesh: Mesh | undefined
@@ -375,8 +430,8 @@ export function buildTree(
     return m
   }
   const addMeshToLive = (m: Mesh) => {
-    m.castShadow = true
-    m.receiveShadow = m.userData.role === 'wood' || !sh.softSelfShadow
+    m.castShadow = !m.userData.noCastShadow
+    m.receiveShadow = !m.userData.noReceiveShadow && (m.userData.role === 'wood' || !currentSpec.shading.softSelfShadow)
     m.visible = m.userData.role === 'wood' ? currentView !== 'crown' : currentView !== 'skeleton'
     meshes.push(m)
     group.add(m)
@@ -404,7 +459,7 @@ export function buildTree(
     const useClumpMass = effectiveColorMass >= .55 && skeleton.clusters.length > 0
       && spec.leaves.cardType !== 'drape' && spec.leaves.cardType !== 'strip'
     const hasBranchGeomEdit = hasGlobalBranchOffset(spec.branches) || Boolean(spec.branchEdits?.some(hasGeometricEdit))
-    const useFittedEnv = hasBranchGeomEdit || Boolean(form)
+    const useFittedEnv = hasBranchGeomEdit || Boolean(form) || Boolean(options.skeleton)
     const lift = Math.max(0, Math.min(.75, spec.crown.canopyLift ?? 0))
     const effectiveLeafParams = leafPreset === 'painted'
       ? { ...spec.leaves, atlasCols: 1, atlasRows: 1, atlasRegions: undefined }
@@ -678,6 +733,138 @@ export function buildTree(
       stats.flowers = bp.flowers
       stats.triangles += meshTriCount(bp.flowerGeometry)
     }
+    } else if (underwater) {
+    const uw = spec.underwater ?? defaultUnderwater
+    const uwRes = buildUnderwater(spec)
+    const primaryTex = uwRes.morph === 'sponge'
+      ? getUnderwaterSpongeTextures(uw.poreStrength, spec.seed)
+      : uwRes.morph === 'coral'
+        ? getUnderwaterCoralTextures()
+        : getUnderwaterKelpTextures()
+    const ns = uwRes.morph === 'sponge'
+      ? 0.4 + uw.poreStrength * 0.8
+      : uwRes.morph === 'coral'
+        ? 0.3 + uw.poreStrength * 0.45
+        : 0.35
+    uwPrimaryMat = trackMat(new MeshStandardMaterial({
+      vertexColors: true,
+      roughness: uw.roughness,
+      metalness: 0,
+      map: primaryTex.map ?? null,
+      normalMap: primaryTex.normalMap,
+      normalScale: new Vector2(ns, ns),
+      roughnessMap: primaryTex.roughnessMap ?? null,
+      ...(uwRes.morph === 'kelp' ? { side: DoubleSide } : {}),
+    }))
+    uwPrimaryMat.name = uwRes.morph === 'kelp'
+      ? 'Mat_Underwater_Kelp'
+      : uwRes.morph === 'coral'
+        ? 'Mat_Underwater_Coral'
+        : 'Mat_Underwater_Sponge'
+    uwPrimaryMesh = new Mesh(uwRes.primaryGeometry, uwPrimaryMat)
+    uwPrimaryMesh.name = uwRes.morph === 'kelp'
+      ? 'Underwater kelp'
+      : uwRes.morph === 'coral'
+        ? 'Underwater coral'
+        : 'Underwater sponge'
+    uwPrimaryMesh.userData.role = 'foliage'
+    meshes.push(uwPrimaryMesh)
+    stats.branches = uwRes.partCount
+    stats.leaves = uwRes.tipCount + uwRes.grassCount
+    stats.triangles += meshTriCount(uwRes.primaryGeometry)
+
+    if (uwRes.baseGeometry) {
+      const baseTex = getUnderwaterBaseTextures(uw.baseStyle === 'sand-mound' ? 'sand-mound' : 'pebbles')
+      uwBaseMat = trackMat(new MeshStandardMaterial({
+        vertexColors: true,
+        roughness: uw.baseStyle === 'sand-mound' ? 0.86 : 0.72,
+        metalness: 0,
+        map: baseTex.map ?? null,
+        normalMap: baseTex.normalMap,
+        normalScale: new Vector2(0.45, 0.45),
+        roughnessMap: baseTex.roughnessMap ?? null,
+      }))
+      uwBaseMat.name = 'Mat_Underwater_Base'
+      uwBaseMesh = new Mesh(uwRes.baseGeometry, uwBaseMat)
+      uwBaseMesh.name = 'Underwater base'
+      uwBaseMesh.userData.role = 'wood'
+      meshes.push(uwBaseMesh)
+      stats.triangles += meshTriCount(uwRes.baseGeometry)
+    }
+
+    if (uwRes.grassGeometry) {
+      uwGrassMat = trackMat(new MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.46,
+        metalness: 0,
+      }))
+      uwGrassMat.name = 'Mat_Underwater_Seagrass'
+      uwGrassMesh = new Mesh(uwRes.grassGeometry, uwGrassMat)
+      uwGrassMesh.name = 'Underwater seagrass'
+      uwGrassMesh.userData.role = 'foliage'
+      meshes.push(uwGrassMesh)
+      stats.triangles += meshTriCount(uwRes.grassGeometry)
+    }
+  } else if (vine) {
+    const vSpec = spec.vine ?? defaultVine
+    const vineHost = resolveVineHostIndex(spec)
+    const vineRes = buildVine(spec, { hostIndex: vineHost })
+    group.userData.resolvedVinePaths = vineRes.resolvedPaths
+
+    vineStemMat = trackMat(new MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.72,
+      metalness: 0,
+    }))
+    vineStemMat.name = 'Mat_Vine_Stem'
+    vineStemMesh = new Mesh(vineRes.stemGeometry, vineStemMat)
+    vineStemMesh.name = 'Vine stems'
+    vineStemMesh.userData.role = 'wood'
+    meshes.push(vineStemMesh)
+    stats.branches = vineRes.strandCount + vineRes.tendrilCount
+    stats.triangles += meshTriCount(vineRes.stemGeometry)
+
+    if (vineRes.leafGeometry) {
+      vineLeafMat = trackMat(new MeshStandardMaterial({
+        map: getVineTexture('vine-leaves-2x2'),
+        alphaTest: vSpec.alphaCutoff,
+        side: DoubleSide,
+        vertexColors: true,
+        roughness: 0.64,
+        metalness: 0,
+        emissive: new Color('#183410'),
+        emissiveIntensity: 0.22,
+      }))
+      vineLeafMat.name = 'Mat_Vine_Leaves'
+      vineLeafMesh = new Mesh(vineRes.leafGeometry, vineLeafMat)
+      vineLeafMesh.name = 'Vine leaves'
+      vineLeafMesh.userData.role = 'foliage'
+      vineLeafMesh.userData.noReceiveShadow = true
+      meshes.push(vineLeafMesh)
+      stats.leaves = vineRes.leafCount
+      stats.triangles += meshTriCount(vineRes.leafGeometry)
+    }
+
+    if (vineRes.flowerGeometry) {
+      vineFlowerMat = trackMat(new MeshStandardMaterial({
+        map: getVineTexture('vine-flowers-2x2'),
+        alphaTest: vSpec.alphaCutoff,
+        side: DoubleSide,
+        vertexColors: true,
+        roughness: 0.56,
+        metalness: 0,
+        emissive: new Color(vSpec.flowerColor).multiplyScalar(0.28),
+        emissiveIntensity: 0.30,
+      }))
+      vineFlowerMat.name = 'Mat_Vine_Flowers'
+      vineFlowerMesh = new Mesh(vineRes.flowerGeometry, vineFlowerMat)
+      vineFlowerMesh.name = 'Vine flowers'
+      vineFlowerMesh.userData.role = 'foliage'
+      vineFlowerMesh.userData.noReceiveShadow = true
+      meshes.push(vineFlowerMesh)
+      stats.flowers = vineRes.flowerCount
+      stats.triangles += meshTriCount(vineRes.flowerGeometry)
+    }
   } else if (ground) {
     const { geometry, blades } = buildGround(spec, env)
     const modeledBlade = spec.kind === 'grass' && spec.ground.mode !== 'card'
@@ -758,7 +945,7 @@ export function buildTree(
     stats.triangles += meshTriCount(pt.geometry)
   }
   // Optional stylized ancient wishing-tree decorative accents (mossy boulders, flat-folded silk ribbons, wooden plaques, golden sparkles)
-  if (sh.accent === 'wishing' && !ground && !flowerbed && !lotus && !botanical) {
+  if (sh.accent === 'wishing' && !ground && !flowerbed && !lotus && !botanical && !underwater && !vine) {
     const acc = buildWishingAccents(skeleton, spec.seed, spec.accents)
     accentGroup = acc.group
     accentTriangles = acc.triangles
@@ -804,6 +991,16 @@ export function buildTree(
      *  Skips skeleton generation and spatial-hash leaf placement; updates stats & disposes replaced geometries. */
     remeshForOptimize(nextSpec: TreeSpec): boolean {
       if (nextSpec.kind !== currentSpec.kind || nextSpec.seed !== currentSpec.seed) return false
+      if (nextSpec.kind === 'underwater') {
+        const curUw = currentSpec.underwater ?? defaultUnderwater
+        const nextUw = nextSpec.underwater ?? defaultUnderwater
+        if (nextUw.morph !== curUw.morph || nextUw.baseStyle !== curUw.baseStyle) return false
+      }
+      if (nextSpec.kind === 'vine') {
+        const curV = currentSpec.vine ?? defaultVine
+        const nextV = nextSpec.vine ?? defaultVine
+        if (nextV.hostKind !== curV.hostKind || nextV.hostSeed !== curV.hostSeed) return false
+      }
       if (nextSpec.kind !== 'broadleaf' && hasLeafEdits(nextSpec.leafEdits)) return false
       if (spec.kind === 'broadleaf' && (!leafPlacementCache || nextSpec.leaves.cardType !== currentSpec.leaves.cardType)) {
         return false
@@ -1005,6 +1202,126 @@ export function buildTree(
         else if (bp.coreGeometry) bp.coreGeometry.dispose()
         if (bp.flowerGeometry && botFlowerMesh) { swapMeshGeometry(botFlowerMesh, bp.flowerGeometry); stats.flowers = bp.flowers }
         else if (bp.flowerGeometry) bp.flowerGeometry.dispose()
+      } else if (underwater && uwPrimaryMesh && uwPrimaryMat) {
+        const uw = nextSpec.underwater ?? defaultUnderwater
+        const uwRes = buildUnderwater(nextSpec)
+        swapMeshGeometry(uwPrimaryMesh, uwRes.primaryGeometry)
+        uwPrimaryMat.roughness = uw.roughness
+        if (uwRes.baseGeometry) {
+          if (uwBaseMesh) {
+            swapMeshGeometry(uwBaseMesh, uwRes.baseGeometry)
+          } else {
+            if (!uwBaseMat) {
+              const baseTex = getUnderwaterBaseTextures(uw.baseStyle === 'sand-mound' ? 'sand-mound' : 'pebbles')
+              uwBaseMat = trackMat(new MeshStandardMaterial({
+                vertexColors: true,
+                roughness: uw.baseStyle === 'sand-mound' ? 0.86 : 0.72,
+                metalness: 0,
+                map: baseTex.map ?? null,
+                normalMap: baseTex.normalMap,
+                normalScale: new Vector2(0.45, 0.45),
+                roughnessMap: baseTex.roughnessMap ?? null,
+              }))
+              uwBaseMat.name = 'Mat_Underwater_Base'
+            }
+            const bm = new Mesh(uwRes.baseGeometry, uwBaseMat)
+            bm.name = 'Underwater base'
+            bm.userData.role = 'wood'
+            uwBaseMesh = addMeshToLive(bm)
+          }
+        } else if (uwBaseMesh) {
+          removeMeshFromLive(uwBaseMesh)
+          uwBaseMesh = undefined
+        }
+        if (uwRes.grassGeometry) {
+          if (uwGrassMesh) {
+            swapMeshGeometry(uwGrassMesh, uwRes.grassGeometry)
+          } else {
+            if (!uwGrassMat) {
+              uwGrassMat = trackMat(new MeshStandardMaterial({
+                vertexColors: true,
+                roughness: 0.46,
+                metalness: 0,
+              }))
+              uwGrassMat.name = 'Mat_Underwater_Seagrass'
+            }
+            const gm = new Mesh(uwRes.grassGeometry, uwGrassMat)
+            gm.name = 'Underwater seagrass'
+            gm.userData.role = 'foliage'
+            uwGrassMesh = addMeshToLive(gm)
+          }
+        } else if (uwGrassMesh) {
+          removeMeshFromLive(uwGrassMesh)
+          uwGrassMesh = undefined
+        }
+        stats.branches = uwRes.partCount
+        stats.leaves = uwRes.tipCount + uwRes.grassCount
+      } else if (vine && vineStemMesh) {
+        const vSpec = nextSpec.vine ?? defaultVine
+        const vineRes = buildVine(nextSpec, { hostIndex: resolveVineHostIndex(nextSpec) })
+        group.userData.resolvedVinePaths = vineRes.resolvedPaths
+        swapMeshGeometry(vineStemMesh, vineRes.stemGeometry)
+        stats.branches = vineRes.strandCount + vineRes.tendrilCount
+
+        if (vineRes.leafGeometry) {
+          if (vineLeafMesh) {
+            swapMeshGeometry(vineLeafMesh, vineRes.leafGeometry)
+          } else {
+            if (!vineLeafMat) {
+              vineLeafMat = trackMat(new MeshStandardMaterial({
+                map: getVineTexture('vine-leaves-2x2'),
+                alphaTest: vSpec.alphaCutoff,
+                side: DoubleSide,
+                vertexColors: true,
+                roughness: 0.64,
+                metalness: 0,
+                emissive: new Color('#183410'),
+                emissiveIntensity: 0.22,
+              }))
+              vineLeafMat.name = 'Mat_Vine_Leaves'
+            }
+            const lm = new Mesh(vineRes.leafGeometry, vineLeafMat)
+            lm.name = 'Vine leaves'
+            lm.userData.role = 'foliage'
+            lm.userData.noReceiveShadow = true
+            vineLeafMesh = addMeshToLive(lm)
+          }
+          stats.leaves = vineRes.leafCount
+        } else if (vineLeafMesh) {
+          removeMeshFromLive(vineLeafMesh)
+          vineLeafMesh = undefined
+          stats.leaves = 0
+        }
+
+        if (vineRes.flowerGeometry) {
+          if (vineFlowerMesh) {
+            swapMeshGeometry(vineFlowerMesh, vineRes.flowerGeometry)
+          } else {
+            if (!vineFlowerMat) {
+              vineFlowerMat = trackMat(new MeshStandardMaterial({
+                map: getVineTexture('vine-flowers-2x2'),
+                alphaTest: vSpec.alphaCutoff,
+                side: DoubleSide,
+                vertexColors: true,
+                roughness: 0.56,
+                metalness: 0,
+                emissive: new Color(vSpec.flowerColor).multiplyScalar(0.28),
+                emissiveIntensity: 0.30,
+              }))
+              vineFlowerMat.name = 'Mat_Vine_Flowers'
+            }
+            const fm = new Mesh(vineRes.flowerGeometry, vineFlowerMat)
+            fm.name = 'Vine flowers'
+            fm.userData.role = 'foliage'
+            fm.userData.noReceiveShadow = true
+            vineFlowerMesh = addMeshToLive(fm)
+          }
+          stats.flowers = vineRes.flowerCount
+        } else if (vineFlowerMesh) {
+          removeMeshFromLive(vineFlowerMesh)
+          vineFlowerMesh = undefined
+          stats.flowers = 0
+        }
       } else if (ground && groundMesh) {
         const { geometry, blades } = buildGround(nextSpec, env)
         if (nextCustomNormal) applyCustomLeafNormals(geometry, env, nextSpec.normalEdit!, nextSpec.seed)
@@ -1039,7 +1356,7 @@ export function buildTree(
           if (flowerOverlayMesh) { removeMeshFromLive(flowerOverlayMesh); flowerOverlayMesh = undefined }
           stats.flowers = 0
         }
-      } else if (!lotus && !flowerbed && !botanical) {
+      } else if (!lotus && !flowerbed && !botanical && !underwater && !vine) {
         if (flowerOverlayMesh) { removeMeshFromLive(flowerOverlayMesh); flowerOverlayMesh = undefined }
         stats.flowers = 0
       }
@@ -1059,9 +1376,24 @@ export function buildTree(
       if (
         nextSpec.kind !== currentSpec.kind
         || nextSpec.seed !== currentSpec.seed
+        || (nextSpec.kind === 'underwater' && (
+          (nextSpec.underwater ?? defaultUnderwater).morph !== (currentSpec.underwater ?? defaultUnderwater).morph
+          || (nextSpec.underwater ?? defaultUnderwater).baseStyle !== (currentSpec.underwater ?? defaultUnderwater).baseStyle
+        ))
         || (spec.kind === 'broadleaf' && (!leafPlacementCache || nextSpec.leaves.cardType !== currentSpec.leaves.cardType))
       ) {
-        const built = buildTree(nextSpec, textures)
+        const sameVineHost =
+          currentSpec.kind === 'vine'
+          && vineHostKeyFor(nextSpec) === vineHostKeyFor(currentSpec)
+          && cachedVineHostKey === vineHostKeyFor(nextSpec)
+        const vineBuildOpts: BuildTreeOptions | undefined = nextSpec.kind === 'vine'
+          ? (hasExternalHost
+              ? { hostObject: options.hostObject, hostIndex: cachedVineHostIndex }
+              : sameVineHost
+                ? { hostIndex: cachedVineHostIndex }
+                : undefined)
+          : undefined
+        const built = buildTree(nextSpec, textures, vineBuildOpts)
         return { group: built.group, stats: { ...built.stats }, dispose: () => built.dispose() }
       }
       const t0 = performance.now()
@@ -1085,14 +1417,14 @@ export function buildTree(
         m.name = name
         m.userData.role = role
         m.castShadow = true
-        m.receiveShadow = role === 'wood' || !sh.softSelfShadow
+        m.receiveShadow = !m.userData.noReceiveShadow && (role === 'wood' || !nextSpec.shading.softSelfShadow)
         cloneGroup.add(m)
         cloneStats.triangles += meshTriCount(geo)
         return m
       }
 
       let cloneBarkMat: Material = currentBark
-      if (!shareMaterials && !ground && !flowerbed && !bamboo && !lotus && !palm && !botanical && nextSpec.trunk.sculpt && nextSpec.trunk.sculpt.intensity > 0) {
+      if (!shareMaterials && !ground && !flowerbed && !bamboo && !lotus && !palm && !botanical && !underwater && !vine && nextSpec.trunk.sculpt && nextSpec.trunk.sculpt.intensity > 0) {
         const freshBark = buildBarkFor(nextSpec, textures)
         cloneDisposables.push(freshBark)
         cloneBarkMat = freshBark
@@ -1209,6 +1541,88 @@ export function buildTree(
           fm.receiveShadow = false
           cloneStats.flowers = bp.flowers
         } else if (bp.flowerGeometry) bp.flowerGeometry.dispose()
+      } else if (underwater && uwPrimaryMat) {
+        const uw = nextSpec.underwater ?? defaultUnderwater
+        const uwRes = buildUnderwater(nextSpec)
+        const pName = uwRes.morph === 'kelp'
+          ? 'Underwater kelp'
+          : uwRes.morph === 'coral'
+            ? 'Underwater coral'
+            : 'Underwater sponge'
+        addCloneMesh(uwRes.primaryGeometry, uwPrimaryMat, pName, 'foliage')
+        if (uwRes.baseGeometry) {
+          if (!uwBaseMat) {
+            const baseTex = getUnderwaterBaseTextures(uw.baseStyle === 'sand-mound' ? 'sand-mound' : 'pebbles')
+            uwBaseMat = trackMat(new MeshStandardMaterial({
+              vertexColors: true,
+              roughness: uw.baseStyle === 'sand-mound' ? 0.86 : 0.72,
+              metalness: 0,
+              map: baseTex.map ?? null,
+              normalMap: baseTex.normalMap,
+              normalScale: new Vector2(0.45, 0.45),
+              roughnessMap: baseTex.roughnessMap ?? null,
+            }))
+            uwBaseMat.name = 'Mat_Underwater_Base'
+          }
+          addCloneMesh(uwRes.baseGeometry, uwBaseMat, 'Underwater base', 'wood')
+        }
+        if (uwRes.grassGeometry) {
+          if (!uwGrassMat) {
+            uwGrassMat = trackMat(new MeshStandardMaterial({
+              vertexColors: true,
+              roughness: 0.46,
+              metalness: 0,
+            }))
+            uwGrassMat.name = 'Mat_Underwater_Seagrass'
+          }
+          addCloneMesh(uwRes.grassGeometry, uwGrassMat, 'Underwater seagrass', 'foliage')
+        }
+        cloneStats.branches = uwRes.partCount
+        cloneStats.leaves = uwRes.tipCount + uwRes.grassCount
+      } else if (vine && vineStemMat) {
+        const vSpec = nextSpec.vine ?? defaultVine
+        const vineRes = buildVine(nextSpec, { hostIndex: resolveVineHostIndex(nextSpec) })
+        cloneGroup.userData.resolvedVinePaths = vineRes.resolvedPaths
+        addCloneMesh(vineRes.stemGeometry, vineStemMat, 'Vine stems', 'wood')
+        if (vineRes.leafGeometry) {
+          if (!vineLeafMat) {
+            vineLeafMat = trackMat(new MeshStandardMaterial({
+              map: getVineTexture('vine-leaves-2x2'),
+              alphaTest: vSpec.alphaCutoff,
+              side: DoubleSide,
+              vertexColors: true,
+              roughness: 0.64,
+              metalness: 0,
+              emissive: new Color('#183410'),
+              emissiveIntensity: 0.22,
+            }))
+            vineLeafMat.name = 'Mat_Vine_Leaves'
+          }
+          const lm = addCloneMesh(vineRes.leafGeometry, vineLeafMat, 'Vine leaves', 'foliage')
+          lm.receiveShadow = false
+          lm.userData.noReceiveShadow = true
+        }
+        if (vineRes.flowerGeometry) {
+          if (!vineFlowerMat) {
+            vineFlowerMat = trackMat(new MeshStandardMaterial({
+              map: getVineTexture('vine-flowers-2x2'),
+              alphaTest: vSpec.alphaCutoff,
+              side: DoubleSide,
+              vertexColors: true,
+              roughness: 0.56,
+              metalness: 0,
+              emissive: new Color(vSpec.flowerColor).multiplyScalar(0.28),
+              emissiveIntensity: 0.30,
+            }))
+            vineFlowerMat.name = 'Mat_Vine_Flowers'
+          }
+          const fm = addCloneMesh(vineRes.flowerGeometry, vineFlowerMat, 'Vine flowers', 'foliage')
+          fm.receiveShadow = false
+          fm.userData.noReceiveShadow = true
+        }
+        cloneStats.branches = vineRes.strandCount + vineRes.tendrilCount
+        cloneStats.leaves = vineRes.leafCount
+        cloneStats.flowers = vineRes.flowerCount
       } else if (ground && groundMat) {
         const { geometry, blades } = buildGround(nextSpec, env)
         if (nextCustomNormal) applyCustomLeafNormals(geometry, env, nextSpec.normalEdit!, nextSpec.seed)
@@ -1393,7 +1807,7 @@ export function buildTree(
           for (const m of foliageMeshes) { const u = uniformOf(m); if (u) u.uTopWarmth.value = nextSpec.shading.topWarmth }
           handled = true; break
         case 'shading.softSelfShadow':
-          for (const m of foliageMeshes) m.receiveShadow = !nextSpec.shading.softSelfShadow
+          for (const m of foliageMeshes) m.receiveShadow = !m.userData.noReceiveShadow && !nextSpec.shading.softSelfShadow
           handled = true; break
         case 'leaves.alphaCutoff':
           if (nextSpec.kind === 'broadleaf' && primary) { setAlphaTest(primary, nextSpec.leaves.alphaCutoff); handled = true }
@@ -1445,6 +1859,61 @@ export function buildTree(
             if (u) u.uLeafFacing.value = nextSpec.flowers.cardType === 'cross' ? 0 : nextSpec.flowers.cameraFacing
           }
           handled = true; break
+        case 'underwater.roughness':
+          if (nextSpec.kind === 'underwater' && nextSpec.underwater && uwPrimaryMat) {
+            uwPrimaryMat.roughness = nextSpec.underwater.roughness
+            handled = true
+          }
+          break
+        case 'underwater.poreStrength':
+          if (nextSpec.kind === 'underwater' && nextSpec.underwater && uwPrimaryMat) {
+            const uw = nextSpec.underwater
+            if (uw.morph === 'sponge') {
+              const tex = getUnderwaterSpongeTextures(uw.poreStrength, nextSpec.seed)
+              uwPrimaryMat.map = tex.map ?? null
+              uwPrimaryMat.normalMap = tex.normalMap
+              uwPrimaryMat.roughnessMap = tex.roughnessMap ?? null
+              const ns = 0.4 + uw.poreStrength * 0.8
+              uwPrimaryMat.normalScale.set(ns, ns)
+              uwPrimaryMat.needsUpdate = true
+            } else if (uw.morph === 'coral') {
+              const ns = 0.3 + uw.poreStrength * 0.45
+              uwPrimaryMat.normalScale.set(ns, ns)
+            }
+            handled = true
+          }
+          break
+        case 'underwater.colorBase':
+        case 'underwater.colorMid':
+        case 'underwater.colorTip':
+        case 'underwater.aoStrength':
+          if (nextSpec.kind === 'underwater' && nextSpec.underwater && uwPrimaryMesh) {
+            if (recolorUnderwaterGeometry(uwPrimaryMesh.geometry, nextSpec.underwater)) {
+              handled = true
+            }
+          }
+          break
+        case 'underwater.baseColor':
+          if (nextSpec.kind === 'underwater' && nextSpec.underwater && uwBaseMesh) {
+            if (recolorUnderwaterGeometry(uwBaseMesh.geometry, nextSpec.underwater)) {
+              handled = true
+            }
+          }
+          break
+        case 'underwater.grassColor':
+          if (nextSpec.kind === 'underwater' && nextSpec.underwater && uwGrassMesh) {
+            if (recolorUnderwaterGeometry(uwGrassMesh.geometry, nextSpec.underwater)) {
+              handled = true
+            }
+          }
+          break
+        case 'vine.alphaCutoff':
+          if (nextSpec.kind === 'vine' && nextSpec.vine) {
+            if (vineLeafMesh) setAlphaTest(vineLeafMesh, nextSpec.vine.alphaCutoff)
+            if (vineFlowerMesh) setAlphaTest(vineFlowerMesh, nextSpec.vine.alphaCutoff)
+            handled = true
+          }
+          break
       }
       if (handled) {
         currentSpec = nextSpec

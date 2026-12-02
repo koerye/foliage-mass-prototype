@@ -184,6 +184,8 @@ byId('app').innerHTML = `
   <nav aria-label="项目操作">
     <a class="b-link" href="./broadleaf.html" title="返回程序化树木工作台">← 树木工作台</a>
     <a class="b-link" href="./ai.html" title="前往 AI 模式空白工程">✦ AI 模式</a>
+    <a class="b-link" href="./clay.html" title="粘土体块植物工作台 · 哑光粘土松树、圆冠橡树与林地小品">🍄 粘土植物</a>
+    <a class="b-link" href="./sketch.html" title="3D 画线造树工作台 · 3D 视口磁吸画线一键生成树木">✏️ 画线造树</a>
     <a class="b-link" href="./scene.html" title="场景组装工作台 · 自由摆放树木花草石头查看整体效果">❖ 场景组装</a>
     <button id="rk-quick-reseed" title="随机生成新外形">🎲 随机石形</button>
     <button id="rk-save-preset" class="pl-save-btn" title="将当前石头（支持传统岩与路线 C2 岩）带 3D 缩略图保存到预设库">★ 保存预设</button>
@@ -248,6 +250,8 @@ byId('app').innerHTML = `
           <button type="button" data-polyc-preset="sandstone-ledge-c2" aria-pressed="true">低矮横展砂岩</button>
           <button type="button" data-polyc-preset="block-bluff-c2" aria-pressed="false">阶梯方巨岩</button>
           <button type="button" data-polyc-preset="terraced-moss-bluff-c2" aria-pressed="false">苔藓层叠巨岩</button>
+          <button type="button" data-polyc-preset="limestone-pebble-c2" aria-pressed="false">乳白苔斑石灰岩</button>
+          <button type="button" data-polyc-preset="terracotta-monolith-c2" aria-pressed="false">裂隙红褐崖柱</button>
         </div>
         <div class="rk-polyc-mode-tabs" role="group" aria-label="C2 材质模式">
           <button type="button" data-polyc-mode="photocraft-pbr" aria-pressed="false" title="使用 PhotoCraft Material Studio 制作的无接缝 1024 手绘砂岩+天鹅绒苔藓 PBR 贴图组（支持一键导入替换）">🎨 PhotoCraft</button>
@@ -700,10 +704,12 @@ interface PolyCProtoParams {
   baseColorHex: string
 }
 
-const POLYC_PRESET_META: Record<PolyCsgPresetId, { label: string; canonicalSeed: number; meshName: string }> = {
-  'sandstone-ledge-c2': { label: '低矮横展砂岩', canonicalSeed: 5104, meshName: 'RockC2_SandstoneLedge_LOD0' },
-  'block-bluff-c2': { label: '阶梯方巨岩', canonicalSeed: 7342, meshName: 'RockC2_BlockBluff_LOD0' },
-  'terraced-moss-bluff-c2': { label: '苔藓层叠方巨岩', canonicalSeed: 7301, meshName: 'RockC2_TerracedMossBluff_LOD0' },
+const POLYC_PRESET_META: Record<PolyCsgPresetId, { label: string; canonicalSeed: number; meshName: string; defaultColor: string; defaultMode: PolyPbrMode }> = {
+  'sandstone-ledge-c2': { label: '低矮横展砂岩', canonicalSeed: 5104, meshName: 'RockC2_SandstoneLedge_LOD0', defaultColor: '#caa57c', defaultMode: 'shallow-detail' },
+  'block-bluff-c2': { label: '阶梯方巨岩', canonicalSeed: 7342, meshName: 'RockC2_BlockBluff_LOD0', defaultColor: '#caa57c', defaultMode: 'shallow-detail' },
+  'terraced-moss-bluff-c2': { label: '苔藓层叠方巨岩', canonicalSeed: 7301, meshName: 'RockC2_TerracedMossBluff_LOD0', defaultColor: '#cfa87d', defaultMode: 'photocraft-pbr' },
+  'limestone-pebble-c2': { label: '乳白苔斑石灰岩', canonicalSeed: 6204, meshName: 'RockC2_LimestonePebble_LOD0', defaultColor: '#f4f1e6', defaultMode: 'shallow-detail' },
+  'terracotta-monolith-c2': { label: '竖向裂隙红褐崖柱', canonicalSeed: 8420, meshName: 'RockC2_TerracottaMonolith_LOD0', defaultColor: '#ad6640', defaultMode: 'shallow-detail' },
 }
 
 const DEFAULT_POLYC_PARAMS: PolyCProtoParams = {
@@ -1172,8 +1178,8 @@ function submitPolyCJob(stage: 'preview' | 'bake', reframe = false) {
       size: 512,
       mode: snapshot.mode,
       baseColorHex: snapshot.baseColorHex,
-      dilationPasses: snapshot.preset === 'terraced-moss-bluff-c2' ? 8 : 14,
-      aoRays: snapshot.preset === 'terraced-moss-bluff-c2' ? 10 : 16,
+      dilationPasses: (snapshot.preset === 'terraced-moss-bluff-c2' || snapshot.preset === 'limestone-pebble-c2' || snapshot.preset === 'terracotta-monolith-c2') ? 8 : 14,
+      aoRays: (snapshot.preset === 'terraced-moss-bluff-c2' || snapshot.preset === 'limestone-pebble-c2' || snapshot.preset === 'terracotta-monolith-c2') ? 10 : 16,
       strataStrength: snapshot.strataStrength,
     } : undefined,
   })
@@ -1189,21 +1195,20 @@ function submitPolyCJob(stage: 'preview' | 'bake', reframe = false) {
 function enterPolyCProto(resetParams = false, nextPreset?: PolyCsgPresetId) {
   exitSdfProto()
   const activePreset = nextPreset ?? polyCParams.preset
+  const meta = POLYC_PRESET_META[activePreset]
   if (resetParams) {
     polyCParams = {
       ...DEFAULT_POLYC_PARAMS,
       preset: activePreset,
-      mode: activePreset === 'terraced-moss-bluff-c2' ? 'photocraft-pbr' : DEFAULT_POLYC_PARAMS.mode,
-      seed: POLYC_PRESET_META[activePreset].canonicalSeed,
-      baseColorHex: activePreset === 'terraced-moss-bluff-c2' ? '#cfa87d' : DEFAULT_POLYC_PARAMS.baseColorHex,
+      mode: meta.defaultMode,
+      seed: meta.canonicalSeed,
+      baseColorHex: meta.defaultColor,
     }
   } else if (nextPreset) {
     polyCParams.preset = nextPreset
-    polyCParams.seed = POLYC_PRESET_META[nextPreset].canonicalSeed
-    if (nextPreset === 'terraced-moss-bluff-c2') {
-      polyCParams.mode = 'photocraft-pbr'
-      polyCParams.baseColorHex = '#cfa87d'
-    }
+    polyCParams.seed = meta.canonicalSeed
+    polyCParams.mode = meta.defaultMode
+    polyCParams.baseColorHex = meta.defaultColor
   }
   polyCProtoActive = true
   polyCLastBakeStats = null
@@ -1495,12 +1500,11 @@ document.querySelectorAll<HTMLButtonElement>('[data-polyc-preset]').forEach(btn 
   btn.addEventListener('click', () => {
     const next = btn.dataset.polycPreset as PolyCsgPresetId
     if (!next || polyCParams.preset === next) return
+    const meta = POLYC_PRESET_META[next]
     polyCParams.preset = next
-    polyCParams.seed = POLYC_PRESET_META[next].canonicalSeed
-    if (next === 'terraced-moss-bluff-c2') {
-      polyCParams.mode = 'photocraft-pbr'
-      polyCParams.baseColorHex = '#cfa87d'
-    }
+    polyCParams.seed = meta.canonicalSeed
+    polyCParams.mode = meta.defaultMode
+    polyCParams.baseColorHex = meta.defaultColor
     polyCLastBakeStats = null
     polyCLastUvAudit = null
     polyCAutoBakeAfterPreview = true
@@ -1901,6 +1905,7 @@ bindGlbExportPopover({
         : `${spec.preset}-${spec.seed}`
     return `${stem}${opts.mode === 'merged' ? '-merged' : ''}.glb`
   },
+  getLightingPreset: () => lighting,
   saveBlob: downloadBlob,
   message,
 })

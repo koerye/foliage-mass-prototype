@@ -13,8 +13,8 @@ import { CrownEnvelope, defaultHandles } from '../tree/envelope'
 import { lodPresets, optimizeAt, solveForTriangleBudget } from '../tree/optimize'
 import { buildSkeleton } from '../tree/skeleton'
 import {
-  presetSpec, treeKinds,
-  type BranchEdit, type LeafNormalEditSpec, type TreeKind, type TreeSpec,
+  defaultVine, presetSpec, treeKinds,
+  type BranchEdit, type LeafNormalEditSpec, type TreeKind, type TreeSpec, type VinePathSpec,
 } from '../tree/spec'
 import { CrownEditor, type EditSubMode, type GizmoKind, type NormalTool, type PickablePart } from '../studio/editor'
 import { bindEditToolsUi, editToolsHtml } from '../studio/editor-ui'
@@ -37,6 +37,7 @@ import {
   solveSceneForTriangleBudget,
   type AiPart, type AiSceneAsset, type AiSceneSpec, type EditScope, type LeafTextureSource, type PartCustomTextures,
 } from './scene'
+import { inferAiSceneEcoCategory } from '../ecology'
 import { aiShowcases, getAiShowcase } from './showcase'
 import { createHiddenShowcaseStore } from './showcase-store'
 import { activityLog, initStudioLogging } from '../studio/activity-log'
@@ -51,7 +52,7 @@ const cameras: Record<Camera, string> = { front: '正面', angle: '45°', side: 
 const viewLabel: Record<View, string> = { final: '成品', skeleton: '枝干骨架', crown: '树冠' }
 const kindNames: Record<TreeKind, string> = {
   broadleaf: '阔叶树 / 观花树', conifer: '针叶树', palm: '棕榈树', bamboo: '竹子', lotus: '荷花',
-  grass: '草丛', fern: '蕨类', flowerbed: '花丛模板', botanical: '风格化植物',
+  grass: '草丛', fern: '蕨类', flowerbed: '花丛模板', botanical: '风格化植物', underwater: '水底植物', vine: '攀爬藤蔓',
 }
 const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const fmt = new Intl.NumberFormat('zh-CN')
@@ -63,6 +64,8 @@ byId('app').innerHTML = `
   <nav aria-label="项目操作">
     <a class="b-link" href="./broadleaf.html">← 经典工作台</a>
     <a class="b-link" href="./rock.html" title="风格化石头工作台 · 切面雕刻与赛璐璐">◈ 石头工作台</a>
+    <a class="b-link" href="./clay.html" title="粘土体块植物工作台 · 哑光粘土松树、圆冠橡树与林地小品">🍄 粘土植物</a>
+    <a class="b-link" href="./sketch.html" title="3D 画线造树工作台 · 3D 视口磁吸画线一键生成树木">✏️ 画线造树</a>
     <a class="b-link" href="./scene.html" title="场景组装工作台 · 自由摆放树木花草石头查看整体效果">❖ 场景组装</a>
     <input id="ai-image-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
     <button id="ai-upload-top" class="primary">上传参考图</button>
@@ -90,7 +93,7 @@ byId('app').innerHTML = `
         <div class="ai-drop-card">
           <div class="ai-drop-icon" aria-hidden="true">✦</div>
           <h3>AI 空白植物工程</h3>
-          <p>已暴露全部 6 类植物算法、多叶型贴图库、树冠控制点、真树干样条复刻、LOD 减面与抠图画笔。<br>把任意植物图片拖到这里即可自动生成 3D 植物，或先体验内置成品案例。</p>
+          <p>已暴露全部 11 类植物算法、多叶型贴图库、树冠控制点、真树干样条复刻、LOD 减面与抠图画笔。<br>把任意植物图片拖到这里即可自动生成 3D 植物，或先体验内置成品案例。</p>
           <div class="ai-drop-actions">
             <button type="button" id="ai-drop-btn" class="primary">选择或拖入植物图片</button>
             <button type="button" id="ai-showcase-btn" class="pl-showcase-btn">✿ 浏览案例库（${visibleShowcases().length}）</button>
@@ -261,7 +264,9 @@ let view: View = 'final'
 let camera: Camera = 'front'
 let lighting: LightingPreset = 'neutral'
 let userDirty = false
-const aiHistory = new SnapshotHistory<AiSceneSpec>({ maxDepth: 30, clone: deepClone })
+let historySeq = 0
+const nextHistorySeq = () => ++historySeq
+const aiHistory = new SnapshotHistory<AiSceneSpec>({ maxDepth: 30, clone: deepClone, nextSeq: nextHistorySeq })
 
 function setLightingMood(mood: LightingPreset) {
   lighting = mood
@@ -347,6 +352,28 @@ const editor: CrownEditor | undefined = viewer ? new CrownEditor(viewer, {
     const p = activePart()
     return p ? sceneAsset?.partAssets.get(p.id)?.group : undefined
   },
+  vineHostObject: () => undefined,
+  vineHostIndex: () => undefined,
+  resolvedVinePaths: () => {
+    const p = activePart()
+    return p ? (sceneAsset?.partAssets.get(p.id)?.group.userData.resolvedVinePaths as VinePathSpec[] | undefined) : undefined
+  },
+  setVinePaths: (paths: VinePathSpec[], final: boolean) => {
+    const p = activePart()
+    if (!p) return
+    userDirty = true
+    const baseVine = p.spec.vine ?? defaultVine
+    p.spec = { ...p.spec, vine: { ...baseVine, paths } }
+    if (final) {
+      activityLog.action(`编辑部件「${p.label}」藤蔓路径控制点（${paths.length} 条）`, { partId: p.id, strands: paths.length }, 'scene')
+    }
+    if (p.enabled && sceneAsset && !pending && remeshAiPartsOptimize([p])) {
+      syncEditorTransform()
+      editor?.refresh()
+      return
+    }
+    scheduleBuild(final, p.id)
+  },
   partId: () => activePart()?.id,
   partLabel: () => (sceneSpec.parts.length > 1 ? activePart()?.label : undefined),
   canHandleShortcuts: (): boolean => !textureEditor?.isOpen() && !textureLibrary?.isOpen() && !presetLibrary?.isOpen() && !activityLogDrawer?.isOpen() && byId('ai-mask-modal').hidden,
@@ -420,6 +447,11 @@ const editor: CrownEditor | undefined = viewer ? new CrownEditor(viewer, {
   focusPart: (partId: string) => {
     if (partId !== selectedId) selectPart(partId)
   },
+  nextHistorySeq,
+  shouldHandleUndoShortcut: () => !aiHistory.canUndo || (editor?.topUndoSeq ?? -1) >= aiHistory.topUndoSeq,
+  shouldHandleRedoShortcut: () => !aiHistory.canRedo || (
+    (editor?.topRedoSeq ?? -1) >= 0 && (editor?.topRedoSeq ?? -1) <= aiHistory.topRedoSeq
+  ),
 }) : undefined
 
 // ---- build scheduling (incremental per-part + adaptive drag throttle) ------
@@ -933,8 +965,21 @@ function renderPartList() {
         userDirty = true
         const customMap = partCustomTextures.get(gone)
         if (customMap) { for (const t of Object.values(customMap)) t?.dispose(); partCustomTextures.delete(gone); partCustomNames.delete(gone) }
+        const wasSelected = selectedId === gone
         sceneSpec.parts = sceneSpec.parts.filter(x => x.id !== gone)
-        if (selectedId === gone) selectedId = sceneSpec.parts[0]?.id
+        if (wasSelected) {
+          selectedId = sceneSpec.parts[0]?.id
+          if (editor) {
+            editor.selectedId = undefined
+            editor.selectedBranchId = editor.enabled && editor.subMode === 'nodes' ? 0 : undefined
+            editor.selectedLeafClumpId = undefined
+            editor.selectedVineStrandId = undefined
+            editor.selectedVinePointIdx = undefined
+            editor.hoveredVinePoint = undefined
+            editUi?.showSelectedHandle(undefined)
+          }
+        }
+        editor?.removePartUndo(gone)
         refreshUi(false)
       }
     }
@@ -1030,6 +1075,7 @@ for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-quick-case
 }
 
 function selectPart(id: string) {
+  if (!sceneSpec.parts.some(p => p.id === id)) return
   selectedId = id
   cachedAxis.key = ''
   if (editor) { editor.selectedId = undefined; editor.selectedBranchId = editor.enabled && editor.subMode === 'nodes' ? 0 : undefined; editUi?.showSelectedHandle(undefined) }
@@ -1280,6 +1326,7 @@ byId('ai-clear').onclick = () => {
   lastImageDataUrl = undefined
   presetLibrary?.setActiveId(undefined)
   presetLibrary?.setActiveShowcaseId(undefined)
+  setLightingMood('neutral')
   byId('ai-ref-hud').hidden = true
   byId('ai-ref-show').hidden = true
   refreshUi(true)
@@ -1318,8 +1365,23 @@ byId<HTMLSelectElement>('part-kind').onchange = e => {
   const fresh = createAiPart(nextKind, p.label, p.spec.seed)
   p.spec = fresh.spec
   cachedAxis.key = ''
+  editor?.clearUndo()
+  if (editor) {
+    editor.selectedId = undefined
+    editor.selectedBranchId = undefined
+    editor.selectedVineStrandId = undefined
+    editor.selectedVinePointIdx = undefined
+    editor.hoveredVinePoint = undefined
+    if (nextKind !== 'vine' && editor.subMode === 'vine-path') {
+      editor.setVineTool('select')
+      editor.setSubMode(nextKind === 'grass' || nextKind === 'fern' || nextKind === 'flowerbed' || nextKind === 'botanical' || nextKind === 'lotus' || nextKind === 'underwater' ? 'crown' : 'nodes')
+    } else if (nextKind === 'vine' && (editor.subMode === 'nodes' || editor.subMode === 'crown')) {
+      editor.setSubMode('vine-path')
+    }
+  }
   renderPartList()
   rebuildSinglePart(p.id)
+  editUi?.sync()
 }
 byId<HTMLSelectElement>('part-tex').onchange = e => {
   const p = activePart()
@@ -1823,7 +1885,7 @@ window.addEventListener('keydown', ev => {
   if (!(ev.ctrlKey || ev.metaKey)) return
   const k = ev.key.toLowerCase()
   if (k === 'z' && !ev.shiftKey) {
-    if (editor?.enabled && editor.canUndo()) return
+    if (editor?.enabled && editor.canUndo() && (!aiHistory.canUndo || editor.topUndoSeq >= aiHistory.topUndoSeq)) return
     const prev = aiHistory.undo(sceneSpec)
     if (prev) {
       ev.preventDefault()
@@ -1834,6 +1896,7 @@ window.addEventListener('keydown', ev => {
       message('已撤销场景修改')
     }
   } else if (k === 'y' || (k === 'z' && ev.shiftKey)) {
+    if (editor?.enabled && editor.canRedo() && (!aiHistory.canRedo || (editor.topRedoSeq >= 0 && editor.topRedoSeq <= aiHistory.topRedoSeq))) return
     const next = aiHistory.redo(sceneSpec)
     if (next) {
       ev.preventDefault()
@@ -1937,6 +2000,7 @@ bindGlbExportPopover({
     }
   },
   getFilename: opts => `${fileName()}${opts.mode === 'merged' ? '-merged' : ''}.glb`,
+  getLightingPreset: () => lighting,
   saveBlob: save,
   message,
   emptyMessage: '当前为空白工程，请先上传图片或添加部件',
@@ -1955,6 +2019,7 @@ const presetLibrary = mountPresetLibrary<
 >({
   scope: 'ai',
   store: presetStore,
+  ecoFilters: true,
   showcases: aiShowcases,
   getHiddenShowcaseIds: () => hiddenShowcaseStore.hiddenIds(),
   deleteShowcase: async sc => { await hiddenShowcaseStore.hide(sc.id) },
@@ -1974,6 +2039,7 @@ const presetLibrary = mountPresetLibrary<
       lighting,
       thumbnail: canSave ? captureViewportThumbnail(viewer, [editor?.group]) : '',
       payload: sceneSpec,
+      ecoCategory: inferAiSceneEcoCategory(sceneSpec),
       canSave,
       emptyReason: '当前为空白工程，请先上传图片、加载案例或添加部件',
     }

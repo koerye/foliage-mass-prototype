@@ -4,9 +4,12 @@
 > - **[打开经典树木工作台（主入口）](https://koerye.github.io/foliage-mass-prototype/)** — 全品类程序化植被（含竹子/荷花/羽叶林木/卧枝盆景）、树干雕刻、SpeedTree 枝干/树叶/法线编辑、贴图节点工坊 v2、LOD 与 GLB/FBX 导出
 > - **[打开场景组装工作台（Scene Studio）](https://koerye.github.io/foliage-mass-prototype/scene.html)** — 自由摆放无限资产、直连树木工作台资产库、UE 风格刷草与地形材质笔刷（RVT 联动）、远景 LOD 与透明底抠图
 > - **[打开 AI 模式（丢图生成 & 案例库）](https://koerye.github.io/foliage-mass-prototype/ai.html)** — 面向 Agent / 拖图自动拆解多部件植物、抠图画笔、案例库与整体/单体编辑
-> - **[打开风格化石头工作台（Rock Studio）](https://koerye.github.io/foliage-mass-prototype/rock.html)** — 三层地质切面雕刻、厚涂 & 赛璐璐双着色风格、灰模/线框与 GLB 导出
+> - **[打开风格化石头工作台（Rock Studio）](https://koerye.github.io/foliage-mass-prototype/rock.html)** — 三层地质切面雕刻、路线 C2 显式布尔 512 PBR、厚涂 & 赛璐璐双着色风格与 GLB 导出
+> - **[打开粘土植物工作台（Clay Studio）](https://koerye.github.io/foliage-mass-prototype/clay.html)** — 23 套纯 3D 哑光软陶粘土预设 + 4 套零代码蓝图物种、70 项正交参数、3D 视口云团/分枝/积木编辑、水密保型 QEM 实时减面/LOD 与 `LOD0~LOD3.zip` 导出
+> - **[打开 3D 画线造树工作台（Sketch Studio）](https://koerye.github.io/foliage-mass-prototype/sketch.html)** — 三层 3D 磁吸画笔随手画枝即成树，直通风格化叶卡、微风与 Blender 一键桥接
+> - **[查看版本更新日志（CHANGELOG.md）](./CHANGELOG.md)** — 最新 `v1.2.0` 完整变更与功能清单
 >
-> 💡 **本地运行 & 桌面版**：仓库内置作者精修的 **14 套默认树木预设覆盖**、**个人预设库与场景案例**（`user-presets/`）及 **12 项程序贴图库**（`user-textures/library.json`），支持 Web（`npm run dev`）、Electron 桌面双模版（`npm run electron` / `npm run dist:win`）与内置 MCP 服务（`npm run mcp`）。
+> 💡 **本地运行 & 桌面版**：仓库内置作者精修的 **默认树木预设覆盖**、**个人预设库与场景案例**（`user-presets/`）及 **程序贴图库**（`user-textures/library.json`），支持 Web（`npm run dev`）、Electron 桌面双模版（`npm run electron` / `npm run dist:win`）、Blender 一键桥接与 **31 个内置 MCP 工具**（`npm run mcp`）。
 
 一个基于 **TypeScript + Three.js + WebGL 2 + Vite + Electron** 构建的实时程序化 3D 植被、岩石与场景组装创作工作台，面向游戏与风格化三维场景的资产生产。
 

@@ -2,18 +2,27 @@
 // (translate / rotate / scale), click-to-select raycasting, crisp 2048px diorama shadows,
 // backdrop/lighting moods, wind animation, and clean snapshot/thumbnail capture.
 import {
-  ACESFilmicToneMapping, Box3, BoxHelper, Color, DirectionalLight, Group, HemisphereLight,
-  InstancedMesh, LOD, MathUtils, Mesh, MOUSE, PCFShadowMap, PerspectiveCamera, Plane, Raycaster,
-  Scene, ShadowMaterial, SRGBColorSpace, Vector2, Vector3, WebGLRenderer, type Object3D,
+  ACESFilmicToneMapping, Box3, BoxHelper, BufferGeometry, CatmullRomCurve3, Color, DirectionalLight,
+  Group, HemisphereLight, InstancedMesh, Line, LineBasicMaterial, LOD, MathUtils, Mesh,
+  MeshBasicMaterial, MOUSE, PCFShadowMap, PerspectiveCamera, Plane, Raycaster, Scene,
+  ShadowMaterial, SphereGeometry, SRGBColorSpace, Vector2, Vector3, WebGLRenderer, type Object3D,
 } from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { TransformControls } from 'three/addons/controls/TransformControls.js'
 import { foliageWind } from '../broadleaf/leaf-material'
+import type { VinePathSpec, XYZ } from '../tree/spec'
 import { lightingPresets, type LightingPreset } from '../viewport'
 import { createBrushCursorRing, type BrushCursorRing } from './grass-brush'
 import { backdropMeta, type AssemblyCameraPreset, type BackdropTheme } from './spec'
 
 export type GizmoMode = 'translate' | 'rotate' | 'scale'
+
+export interface VineEditTarget {
+  itemId: string
+  vineWrapper: Object3D
+  hostRoot?: Object3D
+  stemOffset?: number
+}
 
 export interface AssemblyViewportCallbacks {
   onSelect(id: string | undefined): void
@@ -25,6 +34,11 @@ export interface AssemblyViewportCallbacks {
   onBrushStrokeStart?(hit: Vector3, shiftKey: boolean): void
   onBrushStrokeMove?(hit: Vector3, shiftKey: boolean): void
   onBrushStrokeEnd?(): void
+  onVineSelectPoint?(strandId: number, pointIdx: number): void
+  onVineDragStart?(strandId: number, pointIdx: number): void
+  onVineDragMove?(strandId: number, pointIdx: number, localPos: XYZ): void
+  onVineDragEnd?(moved: boolean): void
+  onVineAddPoint?(localPos: XYZ, shiftKey: boolean): void
   onContextLost?(lost: boolean): void
 }
 
@@ -55,6 +69,23 @@ export class AssemblyViewport {
   private draggingGizmo = false
   private brushActive = false
   private brushPainting = false
+  private vineEditActive = false
+  private vineEditTool: 'select' | 'add' = 'select'
+  private vineEditTarget?: VineEditTarget
+  private readonly vineEditGroup = new Group()
+  private readonly vineKnobGeo = new SphereGeometry(1, 14, 10)
+  private readonly vineMatActiveLine = new LineBasicMaterial({ color: '#fde047', depthTest: false })
+  private readonly vineMatInactiveLine = new LineBasicMaterial({ color: '#4ade80', transparent: true, opacity: 0.65, depthTest: false })
+  private readonly vineMatPt = new MeshBasicMaterial({ color: '#34d399', depthTest: false })
+  private readonly vineMatPtSelected = new MeshBasicMaterial({ color: '#fde047', depthTest: false })
+  private readonly vineMatPtInactive = new MeshBasicMaterial({ color: '#6ee7b7', transparent: true, opacity: 0.72, depthTest: false })
+  private draggingVinePoint?: {
+    strandId: number
+    pointIdx: number
+    plane: Plane
+    grab: Vector3
+    moved: boolean
+  }
   private lastPointerClient?: { x: number; y: number }
   private lastBrushHit?: Vector3
   private windEnabled = true
@@ -100,6 +131,11 @@ export class AssemblyViewport {
 
     this.brushCursor = createBrushCursorRing()
     this.scene.add(this.brushCursor.group)
+
+    this.vineEditGroup.name = 'VineEditOverlay'
+    this.vineEditGroup.userData = { isHelper: true, exportIgnore: true }
+    this.vineEditGroup.visible = false
+    this.scene.add(this.vineEditGroup)
 
     // Stylized key + fill + hemisphere lighting with crisp 2048px diorama shadow map
     this.key.castShadow = true
@@ -158,7 +194,7 @@ export class AssemblyViewport {
       )
     })
 
-    this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown)
+    this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown, { capture: true })
     this.renderer.domElement.addEventListener('pointermove', this.onPointerMove)
     this.renderer.domElement.addEventListener('pointerup', this.onPointerUp)
     this.renderer.domElement.addEventListener('pointercancel', this.onCancelActiveInteraction)
@@ -191,7 +227,123 @@ export class AssemblyViewport {
     return this.raycaster.ray.intersectPlane(this.groundPlane, out) ? out : undefined
   }
 
+  private raycastVineHostPoint(clientX: number, clientY: number): { point: Vector3; normal: Vector3 } | undefined {
+    const hostRoot = this.vineEditTarget?.hostRoot
+    if (!hostRoot) return undefined
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return undefined
+    this.pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1
+    this.pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1
+    this.raycaster.setFromCamera(this.pointer, this.camera)
+    const allMeshes: Mesh[] = []
+    const woodMeshes: Mesh[] = []
+    hostRoot.traverse(o => {
+      if (o instanceof Mesh && o.visible && o.userData?.exportIgnore !== true) {
+        allMeshes.push(o)
+        if (o.userData?.role === 'wood') woodMeshes.push(o)
+      }
+    })
+    const targets = woodMeshes.length > 0 ? woodMeshes : allMeshes
+    if (!targets.length) return undefined
+    const hit = this.raycaster.intersectObjects(targets, false)[0]
+    if (!hit) return undefined
+    const n = hit.face ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld).normalize() : new Vector3(0, 1, 0)
+    return { point: hit.point.clone(), normal: n }
+  }
+
+  private pickVineHandleAtClient(clientX: number, clientY: number): { strandId: number; pointIdx: number; knob: Mesh } | undefined {
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return undefined
+    this.pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1
+    this.pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1
+    this.raycaster.setFromCamera(this.pointer, this.camera)
+    const knobs = this.vineEditGroup.children.filter((c): c is Mesh => c instanceof Mesh && c.userData.vineStrandId !== undefined)
+    if (!knobs.length) return undefined
+    const rayHits = new Set(this.raycaster.intersectObjects(knobs, false).map(h => h.object))
+    const sx = clientX - rect.left
+    const sy = clientY - rect.top
+    const camPos = this.camera.position
+    const hits: { strandId: number; pointIdx: number; knob: Mesh; camDist: number; screenDist: number }[] = []
+    for (const knob of knobs) {
+      const worldPos = knob.getWorldPosition(new Vector3())
+      const proj = worldPos.clone().project(this.camera)
+      if (proj.z < -1 || proj.z > 1) continue
+      const kx = (proj.x + 1) * 0.5 * rect.width
+      const ky = (1 - proj.y) * 0.5 * rect.height
+      const screenDist = Math.hypot(kx - sx, ky - sy)
+      if (rayHits.has(knob) || screenDist <= 18) {
+        hits.push({
+          strandId: knob.userData.vineStrandId as number,
+          pointIdx: knob.userData.vinePointIdx as number,
+          knob,
+          camDist: worldPos.distanceTo(camPos),
+          screenDist,
+        })
+      }
+    }
+    hits.sort((a, b) => (a.camDist - b.camDist) || (a.screenDist - b.screenDist))
+    return hits[0]
+  }
+
   private onPointerDown = (ev: PointerEvent) => {
+    if (this.vineEditActive) {
+      if (ev.button === 0 && !ev.altKey && this.vineEditTarget) {
+        const vw = this.vineEditTarget.vineWrapper
+        vw.updateMatrixWorld(true)
+        if (this.vineEditTool === 'add' || ev.shiftKey) {
+          ev.stopImmediatePropagation()
+          ev.preventDefault()
+          const surf = this.raycastVineHostPoint(ev.clientX, ev.clientY)
+          let worldPt: Vector3 | undefined
+          if (surf) {
+            const offset = this.vineEditTarget.stemOffset ?? 0.032
+            worldPt = surf.point.clone().addScaledVector(surf.normal, offset)
+          } else {
+            const rect = this.renderer.domElement.getBoundingClientRect()
+            this.pointer.x = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1
+            this.pointer.y = -((ev.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1
+            this.raycaster.setFromCamera(this.pointer, this.camera)
+            const camDir = new Vector3()
+            this.camera.getWorldDirection(camDir)
+            const centerWorld = vw.localToWorld(new Vector3(0, 1.3, 0))
+            const fallbackPlane = new Plane().setFromNormalAndCoplanarPoint(camDir, centerWorld)
+            const planeHit = new Vector3()
+            if (this.raycaster.ray.intersectPlane(fallbackPlane, planeHit)) worldPt = planeHit
+          }
+          if (worldPt) {
+            const localPt = vw.worldToLocal(worldPt)
+            this.cb.onVineAddPoint?.([localPt.x, Math.max(0.01, localPt.y), localPt.z], ev.shiftKey)
+          }
+        } else {
+          const hitHandle = this.pickVineHandleAtClient(ev.clientX, ev.clientY)
+          if (hitHandle) {
+            ev.stopImmediatePropagation()
+            ev.preventDefault()
+            this.cb.onVineSelectPoint?.(hitHandle.strandId, hitHandle.pointIdx)
+            const camDir = new Vector3()
+            this.camera.getWorldDirection(camDir)
+            const worldPos = hitHandle.knob.getWorldPosition(new Vector3())
+            const plane = new Plane().setFromNormalAndCoplanarPoint(camDir, worldPos)
+            const rect = this.renderer.domElement.getBoundingClientRect()
+            this.pointer.x = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1
+            this.pointer.y = -((ev.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1
+            this.raycaster.setFromCamera(this.pointer, this.camera)
+            const onPlane = new Vector3()
+            this.raycaster.ray.intersectPlane(plane, onPlane)
+            this.draggingVinePoint = {
+              strandId: hitHandle.strandId,
+              pointIdx: hitHandle.pointIdx,
+              plane,
+              grab: worldPos.clone().sub(onPlane),
+              moved: false,
+            }
+            this.cb.onVineDragStart?.(hitHandle.strandId, hitHandle.pointIdx)
+          }
+        }
+      }
+      this.pointerDownValid = false
+      return
+    }
     if (this.brushActive) {
       if (ev.button === 0 && !ev.altKey) {
         const hit = this.raycastGroundPoint(ev.clientX, ev.clientY)
@@ -213,6 +365,44 @@ export class AssemblyViewport {
 
   private onPointerMove = (ev: PointerEvent) => {
     this.lastPointerClient = { x: ev.clientX, y: ev.clientY }
+    if (this.vineEditActive) {
+      if (this.draggingVinePoint && this.vineEditTarget) {
+        const vw = this.vineEditTarget.vineWrapper
+        vw.updateMatrixWorld(true)
+        const surf = this.raycastVineHostPoint(ev.clientX, ev.clientY)
+        let worldPt: Vector3 | undefined
+        if (surf) {
+          const offset = this.vineEditTarget.stemOffset ?? 0.032
+          worldPt = surf.point.clone().addScaledVector(surf.normal, offset)
+        } else {
+          const rect = this.renderer.domElement.getBoundingClientRect()
+          this.pointer.x = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1
+          this.pointer.y = -((ev.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1
+          this.raycaster.setFromCamera(this.pointer, this.camera)
+          const planeHit = new Vector3()
+          if (this.raycaster.ray.intersectPlane(this.draggingVinePoint.plane, planeHit)) {
+            worldPt = planeHit.add(this.draggingVinePoint.grab)
+          }
+        }
+        if (worldPt) {
+          this.draggingVinePoint.moved = true
+          const localPt = vw.worldToLocal(worldPt)
+          this.cb.onVineDragMove?.(
+            this.draggingVinePoint.strandId,
+            this.draggingVinePoint.pointIdx,
+            [
+              MathUtils.clamp(localPt.x, -40, 40),
+              Math.max(0.01, MathUtils.clamp(localPt.y, 0.01, 40)),
+              MathUtils.clamp(localPt.z, -40, 40),
+            ],
+          )
+        }
+        return
+      }
+      const hov = this.pickVineHandleAtClient(ev.clientX, ev.clientY)
+      this.renderer.domElement.style.cursor = hov ? 'grab' : (this.vineEditTool === 'add' ? 'crosshair' : '')
+      return
+    }
     if (!this.brushActive) return
     const hit = this.raycastGroundPoint(ev.clientX, ev.clientY)
     this.lastBrushHit = hit?.clone()
@@ -276,6 +466,11 @@ export class AssemblyViewport {
       this.brushPainting = false
       this.cb.onBrushStrokeEnd?.()
     }
+    if (this.draggingVinePoint) {
+      const moved = this.draggingVinePoint.moved
+      this.draggingVinePoint = undefined
+      this.cb.onVineDragEnd?.(moved)
+    }
   }
 
   private onCancelActiveInteraction = () => {
@@ -283,12 +478,25 @@ export class AssemblyViewport {
   }
 
   private onWindowPointerUp = () => {
+    if (this.draggingVinePoint) {
+      const moved = this.draggingVinePoint.moved
+      this.draggingVinePoint = undefined
+      this.cb.onVineDragEnd?.(moved)
+    }
     if (!this.brushPainting) return
     this.brushPainting = false
     this.cb.onBrushStrokeEnd?.()
   }
 
   private onPointerUp = (ev: PointerEvent) => {
+    if (this.vineEditActive) {
+      if (this.draggingVinePoint) {
+        const moved = this.draggingVinePoint.moved
+        this.draggingVinePoint = undefined
+        this.cb.onVineDragEnd?.(moved)
+      }
+      return
+    }
     if (this.brushActive) {
       if (this.brushPainting) {
         this.brushPainting = false
@@ -362,6 +570,10 @@ export class AssemblyViewport {
       }
       this.brushCursor.setPose(0, 0, 0, 1, false, false)
       this.transform.enabled = true
+      if (!this.isAttachedInScene()) {
+        this.attachedTarget = undefined
+        this.attachedId = undefined
+      }
       if (this.attachedTarget && this.attachedTarget.visible && !this.attachedLocked) {
         this.transform.attach(this.attachedTarget)
         this.transformHelper.visible = true
@@ -374,8 +586,158 @@ export class AssemblyViewport {
     }
   }
 
+  private isAttachedInScene(): boolean {
+    for (let p: Object3D | null = this.attachedTarget ?? null; p; p = p.parent) {
+      if (p === this.scene) return true
+    }
+    return false
+  }
+
   isBrushMode(): boolean {
     return this.brushActive
+  }
+
+  private clearVineEditVisuals() {
+    for (const child of [...this.vineEditGroup.children]) {
+      this.vineEditGroup.remove(child)
+      const geo = (child as Mesh | Line).geometry
+      if (geo && geo !== this.vineKnobGeo) geo.dispose()
+    }
+  }
+
+  setVineEditMode(active: boolean, target?: VineEditTarget) {
+    this.cancelActiveDrag()
+    if (active && this.brushActive) {
+      this.setBrushMode(false)
+    }
+    this.vineEditActive = active
+    this.vineEditTarget = active ? target : undefined
+    this.vineEditGroup.visible = active && Boolean(target)
+    if (!active) {
+      this.clearVineEditVisuals()
+    }
+    this.controls.enabled = true
+    if (active) {
+      this.controls.mouseButtons = {
+        LEFT: null as unknown as MOUSE,
+        MIDDLE: MOUSE.DOLLY,
+        RIGHT: MOUSE.ROTATE,
+      }
+      this.transform.enabled = false
+      this.transform.detach()
+      this.transformHelper.visible = false
+      if (this.selectionBox) this.selectionBox.visible = false
+      this.renderer.domElement.style.cursor = this.vineEditTool === 'add' ? 'crosshair' : 'grab'
+    } else {
+      this.controls.mouseButtons = {
+        LEFT: MOUSE.ROTATE,
+        MIDDLE: MOUSE.DOLLY,
+        RIGHT: MOUSE.PAN,
+      }
+      this.transform.enabled = true
+      if (!this.isAttachedInScene()) {
+        this.attachedTarget = undefined
+        this.attachedId = undefined
+      }
+      if (this.attachedTarget && this.attachedTarget.visible && !this.attachedLocked) {
+        this.transform.attach(this.attachedTarget)
+        this.transformHelper.visible = true
+      } else {
+        this.transform.detach()
+        this.transformHelper.visible = false
+      }
+      if (this.selectionBox) this.selectionBox.visible = Boolean(this.attachedTarget && this.attachedTarget.visible)
+      this.renderer.domElement.style.cursor = ''
+    }
+  }
+
+  setVineEditTarget(target?: VineEditTarget) {
+    this.vineEditTarget = this.vineEditActive ? target : undefined
+    this.vineEditGroup.visible = this.vineEditActive && Boolean(target)
+  }
+
+  isVineEditMode(): boolean {
+    return this.vineEditActive
+  }
+
+  setVineEditTool(tool: 'select' | 'add') {
+    this.vineEditTool = tool
+    if (this.vineEditActive) {
+      this.renderer.domElement.style.cursor = tool === 'add' ? 'crosshair' : 'grab'
+    }
+  }
+
+  getVineEditTool(): 'select' | 'add' {
+    return this.vineEditTool
+  }
+
+  updateVineEditVisuals(
+    paths: readonly VinePathSpec[],
+    vineWrapper: Object3D,
+    selectedStrandId?: number,
+    selectedPointIdx?: number,
+  ) {
+    this.clearVineEditVisuals()
+    if (!this.vineEditActive || !paths.length) {
+      this.vineEditGroup.visible = false
+      return
+    }
+    this.vineEditGroup.visible = true
+    vineWrapper.updateMatrixWorld(true)
+    const activeStrand = paths.find(p => p.id === selectedStrandId) ?? paths[0]
+    const worldScale = new Vector3()
+    vineWrapper.getWorldScale(worldScale)
+    const knobSize = Math.max(0.04, Math.min(0.09, 0.052 * Math.max(worldScale.x, worldScale.y, worldScale.z)))
+
+    for (const strand of paths) {
+      const isActive = strand.id === activeStrand.id
+      if (strand.controlPoints.length >= 2) {
+        const worldPts = strand.controlPoints.map(pt => vineWrapper.localToWorld(new Vector3(pt[0], pt[1], pt[2])))
+        const curve = new CatmullRomCurve3(worldPts, false, 'centripetal', 0.45)
+        const sampled = curve.getPoints(Math.max(16, worldPts.length * 6))
+        const geo = new BufferGeometry().setFromPoints(sampled)
+        const line = new Line(geo, isActive ? this.vineMatActiveLine : this.vineMatInactiveLine)
+        line.renderOrder = isActive ? 999 : 996
+        line.userData = { isHelper: true, exportIgnore: true }
+        this.vineEditGroup.add(line)
+      }
+      for (let i = 0; i < strand.controlPoints.length; i++) {
+        const pt = strand.controlPoints[i]
+        const wp = vineWrapper.localToWorld(new Vector3(pt[0], pt[1], pt[2]))
+        const isSel = isActive && i === (selectedPointIdx ?? 0)
+        const knob = new Mesh(
+          this.vineKnobGeo,
+          isSel ? this.vineMatPtSelected : isActive ? this.vineMatPt : this.vineMatPtInactive,
+        )
+        knob.position.copy(wp)
+        knob.scale.setScalar(knobSize * (isSel ? 1.38 : isActive ? 1.0 : 0.85))
+        knob.renderOrder = isSel ? 1020 : isActive ? 1005 : 1001
+        knob.userData = {
+          isHelper: true,
+          exportIgnore: true,
+          vineStrandId: strand.id,
+          vinePointIdx: i,
+        }
+        this.vineEditGroup.add(knob)
+      }
+    }
+  }
+
+  vineHandleScreen(pointIdx: number, strandId?: number): { x: number; y: number } | undefined {
+    const knobs = this.vineEditGroup.children.filter((c): c is Mesh => c instanceof Mesh && c.userData.vineStrandId !== undefined)
+    if (!knobs.length) return undefined
+    const targetStrandId = strandId ?? knobs[0].userData.vineStrandId
+    const hit = knobs.find(k => k.userData.vineStrandId === targetStrandId && k.userData.vinePointIdx === pointIdx)
+      ?? knobs.find(k => k.userData.vinePointIdx === pointIdx)
+      ?? knobs[0]
+    if (!hit) return undefined
+    const wp = hit.getWorldPosition(new Vector3())
+    const proj = wp.project(this.camera)
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    return {
+      x: rect.left + (proj.x + 1) * 0.5 * rect.width,
+      y: rect.top + (1 - proj.y) * 0.5 * rect.height,
+    }
   }
 
   triggerResize() {
@@ -419,7 +781,7 @@ export class AssemblyViewport {
     this.exportGroup.updateMatrixWorld(true)
     const cloneShallowLod0 = (node: Object3D, forceVisible = false): Object3D | undefined => {
       if (!forceVisible && !node.visible) return undefined
-      if (node.userData?.isDistantLod === true) return undefined
+      if (node.userData?.isDistantLod === true || node.userData?.exportIgnore === true) return undefined
       if (node instanceof LOD) {
         const lod0 = node.levels[0]?.object
         if (!lod0) return undefined
@@ -540,6 +902,12 @@ export class AssemblyViewport {
 
   getGizmoMode(): GizmoMode {
     return this.gizmoMode
+  }
+
+  detachIfMatches(target: Object3D) {
+    if (this.attachedTarget === target || this.transform.object === target) {
+      this.attachSelection(undefined, undefined)
+    }
   }
 
   attachSelection(id: string | undefined, target: Object3D | undefined, locked = false) {
@@ -669,6 +1037,7 @@ export class AssemblyViewport {
     const helperWasVisible = this.transformHelper.visible
     const boxWasVisible = this.selectionBox?.visible ?? false
     const cursorWasVisible = this.brushCursor.group.visible
+    const vineEditWasVisible = this.vineEditGroup.visible
     const prevBg = this.scene.background
     const prevFog = this.scene.fog
     const prevClearColor = new Color()
@@ -680,6 +1049,7 @@ export class AssemblyViewport {
       this.transformHelper.visible = false
       if (this.selectionBox) this.selectionBox.visible = false
       this.brushCursor.group.visible = false
+      this.vineEditGroup.visible = false
       if (transparent) {
         this.scene.traverse(obj => {
           if (!obj.visible) return
@@ -728,6 +1098,7 @@ export class AssemblyViewport {
       this.transformHelper.visible = helperWasVisible
       if (this.selectionBox) this.selectionBox.visible = boxWasVisible
       this.brushCursor.group.visible = cursorWasVisible
+      this.vineEditGroup.visible = vineEditWasVisible
       this.renderer.render(this.scene, this.camera)
     }
   }
@@ -758,7 +1129,7 @@ export class AssemblyViewport {
   dispose() {
     cancelAnimationFrame(this.frameId)
     this.observer.disconnect()
-    this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown)
+    this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown, { capture: true })
     this.renderer.domElement.removeEventListener('pointermove', this.onPointerMove)
     this.renderer.domElement.removeEventListener('pointerup', this.onPointerUp)
     this.renderer.domElement.removeEventListener('pointercancel', this.onCancelActiveInteraction)
@@ -769,6 +1140,13 @@ export class AssemblyViewport {
     window.removeEventListener('blur', this.onCancelActiveInteraction)
     window.removeEventListener('pagehide', this.onPageHide)
     this.brushCursor.dispose()
+    this.clearVineEditVisuals()
+    this.vineKnobGeo.dispose()
+    this.vineMatActiveLine.dispose()
+    this.vineMatInactiveLine.dispose()
+    this.vineMatPt.dispose()
+    this.vineMatPtSelected.dispose()
+    this.vineMatPtInactive.dispose()
     this.transform.detach()
     this.transform.dispose()
     this.controls.dispose()

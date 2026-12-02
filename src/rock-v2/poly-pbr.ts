@@ -73,6 +73,8 @@ export interface BakePolyPbrOptions {
   seed?: number
   /** Shallow in-face strata intensity in 'shallow-detail' mode (default 1.0, range 0..1.5). */
   strataStrength?: number
+  /** Specialized stylized surface shader profile (auto-set by Rock Studio / Scene Assembly for new C2 presets). */
+  surfaceStyle?: 'default' | 'soft-limestone' | 'terracotta-monolith'
   /** Stylized flat-terrace inset moss blanket with beveled sandstone rim protection (auto-on for terraced-moss-bluff). */
   mossTop?: boolean
   /** Primary moss hex color when mossTop is enabled (default '#76b82c'). */
@@ -1211,7 +1213,14 @@ export function bakePolyCsgPbr(
   let bevelTexels = 0
   let maxNormalDevDeg = 0
 
-  const usePhotoCraft = opts.mode === 'photocraft-pbr' && Boolean(opts.externalPbr?.stone)
+  const surfaceStyle = opts.surfaceStyle ?? (
+    mesh.id === 'limestone-pebble-c2' || mesh.id === 'limestone-pebble-c1'
+      ? 'soft-limestone'
+      : mesh.id === 'terracotta-monolith-c2' || mesh.id === 'terracotta-monolith-c1'
+        ? 'terracotta-monolith'
+        : 'default'
+  )
+  const usePhotoCraft = opts.mode === 'photocraft-pbr' && Boolean(opts.externalPbr?.stone) && surfaceStyle === 'default'
   const pcStone = opts.externalPbr?.stone
   const pcMoss = opts.externalPbr?.moss
   const pcTileScale = opts.pbrScale ?? (enableMossTop ? 0.66 : 0.62)
@@ -1229,8 +1238,8 @@ export function bakePolyCsgPbr(
     const nlx = normX[pix], nly = normY[pix], nlz = normZ[pix]
     const fid = faceIdBuf[pix]
     const aoVal = aoSmooth[pix]
-    const inNotch = isShoulderNotchFace(fid)
-    const inBevel = isLocalBevelFace(fid)
+    const inNotch = isShoulderNotchFace(fid) || (surfaceStyle === 'terracotta-monolith' && fid >= 70 && fid <= 86)
+    const inBevel = isLocalBevelFace(fid) || (surfaceStyle === 'soft-limestone' && fid >= 110)
 
     aoSumAll += aoVal
     if (inNotch) { notchTexels++; notchAoSum += aoVal }
@@ -1260,6 +1269,231 @@ export function bakePolyCsgPbr(
     const p4 = pix * 4
     let outAo = aoVal
     let outRough = 0.88
+
+    // --- Soft Ivory Moss-Mottled Coastal Limestone Mode (limestone-pebble-c2) ---
+    if (surfaceStyle === 'soft-limestone') {
+      const hNorm = clamp(py / maxY, 0, 1)
+      const upBias = clamp(nly * 0.5 + 0.5, 0, 1)
+      const uScale = 1.0 / Math.max(0.32, maxY)
+
+      // Clean warm creamy ivory base with soft sunlit crown & cool-sage lower undertone (zero muddy brown!)
+      const crownLift = 0.95 + hNorm * 0.055 + (upBias - 0.5) * 0.05
+      let r = baseR * (crownLift + (upBias - 0.5) * 0.015)
+      let g = baseG * crownLift
+      let b = baseB * (crownLift - (upBias - 0.5) * 0.020)
+
+      // Gentle velvety highlight along softly beveled convex ridges (keeps facets softly legible!)
+      const bevelSoft = inBevel ? 0.32 : (1 - smoothstep(0.005, 0.045 * maxY, distConvex)) * 0.24
+      r = lerp(r, Math.min(255, baseR * 1.06 + 8), bevelSoft * upBias)
+      g = lerp(g, Math.min(255, baseG * 1.05 + 7), bevelSoft * upBias)
+      b = lerp(b, Math.min(255, baseB * 1.03 + 4), bevelSoft * upBias)
+
+      // Luminous cool pale sage-grey ambient occlusion in nestled crevices & underside contact (never harsh black!)
+      const creviceAmt = smoothstep(0.94, 0.42, aoVal)
+      const underAmt = smoothstep(0.18, -0.55, nly) * 0.55
+      const shadeAmt = clamp(creviceAmt * 0.72 + underAmt * 0.35, 0, 0.78)
+      r = lerp(r, baseR * 0.68, shadeAmt * 0.62)
+      g = lerp(g, baseG * 0.72, shadeAmt * 0.62)
+      b = lerp(b, baseB * 0.71, shadeAmt * 0.62)
+
+      // Signature watercolor-airbrushed diffused pale sage-green moss mottling on flanks & crevices
+      if (opts.mode !== 'baseline' && strataStrength > 0.01) {
+        const sx = px * uScale, sy = py * uScale, sz = pz * uScale
+        const cloudA = fbm3(sx * 2.15 + 1.3, sy * 2.35 - 0.8, sz * 2.15 + 2.1, seed + 601, 2) * 0.5 + 0.5
+        const cloudB = fbm3(sx * 4.55 - 2.7, sy * 4.10 + 1.9, sz * 4.55 - 1.4, seed + 677, 2) * 0.5 + 0.5
+        const rawField = cloudA * 0.66 + cloudB * 0.34
+        // Favor lower/mid flanks & nestled crevices while keeping top sunlit crown clean creamy ivory!
+        const crownClear = lerp(1.0, 0.44, smoothstep(0.58, 0.95, hNorm) * smoothstep(0.55, 0.92, nly))
+        const flankBoost = smoothstep(0.02, 0.28, hNorm) * (1 - smoothstep(0.72, 0.98, hNorm) * 0.42)
+        const pocketBoost = creviceAmt * 0.24
+        const mottleField = rawField * (0.76 + 0.24 * flankBoost) + pocketBoost
+        const mottleCore = smoothstep(0.50, 0.78, mottleField) * crownClear
+        const mottleHalo = smoothstep(0.39, 0.68, mottleField) * crownClear
+        const mStrength = clamp(strataStrength, 0, 1.5)
+        const haloMix = clamp(mottleHalo * 0.34 * mStrength, 0, 0.42)
+        const coreMix = clamp(mottleCore * 0.58 * mStrength, 0, 0.70)
+        // Soft pastel celadon-sage watercolor palette (#9BB98F halo -> #769E6B core)
+        r = lerp(r, 155 * (r / Math.max(1, baseR)), haloMix)
+        g = lerp(g, 185 * (g / Math.max(1, baseG)), haloMix)
+        b = lerp(b, 143 * (b / Math.max(1, baseB)), haloMix)
+        r = lerp(r, 118 * (0.85 + 0.15 * upBias), coreMix)
+        g = lerp(g, 158 * (0.86 + 0.14 * upBias), coreMix)
+        b = lerp(b, 107 * (0.85 + 0.15 * upBias), coreMix)
+        outRough = lerp(0.84, 0.91, coreMix)
+      } else {
+        outRough = 0.85
+      }
+
+      // Silky chalky stone normal (ultra-gentle <= 1.0 deg micro-velvet, zero noisy bumps!)
+      if (opts.mode !== 'baseline' && strataStrength > 0.01) {
+        const tx = tanX[pix], ty = tanY[pix], tz = tanZ[pix], tw = tanW[pix]
+        const bx = (nly * tz - nlz * ty) * tw
+        const by = (nlz * tx - nlx * tz) * tw
+        const bz = (nlx * ty - nly * tx) * tw
+        const bLen = Math.hypot(bx, by, bz) || 1
+        const bux = bx / bLen, buy = by / bLen, buz = bz / bLen
+        const eps = 0.008 / Math.max(0.4, uScale)
+        const freq = 5.5 * uScale
+        const h0 = fbm3(px * freq + 0.7, py * freq - 0.5, pz * freq + 1.1, seed + 709, 1)
+        const hU = fbm3((px + tx * eps) * freq + 0.7, (py + ty * eps) * freq - 0.5, (pz + tz * eps) * freq + 1.1, seed + 709, 1)
+        const hV = fbm3((px + bux * eps) * freq + 0.7, (py + buy * eps) * freq - 0.5, (pz + buz * eps) * freq + 1.1, seed + 709, 1)
+        const amp = (0.00028 * clamp(strataStrength, 0, 1.4)) / eps
+        const gx = clamp(-(hU - h0) * amp, -0.018, 0.018)
+        const gy = clamp(-(hV - h0) * amp, -0.018, 0.018)
+        const invL = 1 / Math.hypot(gx, gy, 1)
+        const devDeg = (Math.acos(clamp(invL, -1, 1)) * 180) / Math.PI
+        if (devDeg > maxNormalDevDeg) maxNormalDevDeg = devDeg
+        normal[p4] = Math.round(clamp(gx * invL * 0.5 + 0.5, 0, 1) * 255)
+        normal[p4 + 1] = Math.round(clamp(gy * invL * 0.5 + 0.5, 0, 1) * 255)
+        normal[p4 + 2] = Math.round(clamp(invL * 0.5 + 0.5, 0, 1) * 255)
+        normal[p4 + 3] = 255
+      } else {
+        normal[p4] = 128; normal[p4 + 1] = 128; normal[p4 + 2] = 255; normal[p4 + 3] = 255
+      }
+
+      diagnostic[p4] = inBevel ? 56 : 112
+      diagnostic[p4 + 1] = inBevel ? 168 : 172
+      diagnostic[p4 + 2] = inBevel ? 204 : 152
+      diagnostic[p4 + 3] = 255
+
+      const aoByte = Math.round(clamp(outAo, 0, 1) * 255)
+      ao[p4] = aoByte; ao[p4 + 1] = aoByte; ao[p4 + 2] = aoByte; ao[p4 + 3] = 255
+      const rghByte = Math.round(clamp(outRough, 0.04, 0.99) * 255)
+      roughness[p4] = rghByte; roughness[p4 + 1] = rghByte; roughness[p4 + 2] = rghByte; roughness[p4 + 3] = 255
+      albedo[p4] = Math.round(clamp(r, 0, 255))
+      albedo[p4 + 1] = Math.round(clamp(g, 0, 255))
+      albedo[p4 + 2] = Math.round(clamp(b, 0, 255))
+      albedo[p4 + 3] = 255
+      continue
+    }
+
+    // --- Sculpted Terracotta Cliff Monolith Mode (terracotta-monolith-c2) ---
+    if (surfaceStyle === 'terracotta-monolith') {
+      const hNorm = clamp(py / maxY, 0, 1)
+      const upBias = clamp(nly * 0.5 + 0.5, 0, 1)
+      const edgeWearBreakup = 0.62 + 0.38 * fbm3(px * 4.2, py * 4.2, pz * 4.2, seed + 19, 2)
+      const edgeProtect = smoothstep(0.015, 0.055, distHard)
+      const notchProtect = inNotch ? 0 : smoothstep(0.024, 0.085, distNotch)
+      const detailMask = edgeProtect * notchProtect
+
+      // Rich burnt-sienna terracotta base with subtle upward warmth & grounded darker lower foot
+      const baseDamp = 1 - smoothstep(0.0, 0.24 * maxY, py)
+      const toneScale = 0.92 + hNorm * 0.11 + (upBias - 0.5) * 0.08 - baseDamp * 0.14
+      let r = baseR * (toneScale + (upBias - 0.5) * 0.03)
+      let g = baseG * (toneScale + baseDamp * 0.02)
+      let b = baseB * (toneScale - (upBias - 0.5) * 0.025 + baseDamp * 0.03)
+
+      // Broad clean painterly clay wash (subtle tonal variation across vertical faces, ZERO wormy cracks!)
+      if (opts.mode !== 'baseline' && strataStrength > 0.01) {
+        const wash = fbm3(px * 1.9 + 0.9, py * 1.4 - 0.6, pz * 1.9 + 1.7, seed + 811, 2) * 0.068 * detailMask * strataStrength
+        const dust = fbm3(px * 3.8 - 1.5, py * 3.4 + 0.8, pz * 3.8 + 0.4, seed + 857, 2) * 0.032 * detailMask * strataStrength
+        r *= 1 + wash * 1.08 + dust
+        g *= 1 + wash * 0.96 + dust * 1.05
+        b *= 1 + wash * 0.84 + dust * 1.12
+      }
+
+      // Crisp warm sunlit worn clay-ochre highlight strictly on convex ridges & bevel lips (never inside clefts!)
+      const bevelCatch = inNotch
+        ? 0
+        : (inBevel ? 0.54 : 0) + (1 - smoothstep(0.004, 0.028, distConvex)) * clamp(edgeWearBreakup, 0.42, 1.0) * smoothstep(0.016, 0.055, distNotch) * 0.72
+      const catchAmt = clamp(bevelCatch, 0, 0.80)
+      r = lerp(r, Math.min(255, baseR * 1.24 + 22), catchAmt * 0.54)
+      g = lerp(g, Math.min(255, baseG * 1.22 + 16), catchAmt * 0.54)
+      b = lerp(b, Math.min(255, baseB * 1.15 + 10), catchAmt * 0.54)
+      outRough = lerp(0.86, 0.77, catchAmt * 0.6)
+
+      // Crisp deep dark-espresso cleavage seam & concave pocket darkening (reads sharply in Cycles & Godot!)
+      const creviceAmt = smoothstep(0.88, 0.38, aoVal)
+      const seamDark = clamp(creviceAmt * 0.82 + (inNotch ? 0.48 : 0), 0, 0.88)
+      if (seamDark > 0.005) {
+        r = lerp(r, baseR * 0.34, seamDark * 0.74)
+        g = lerp(g, baseG * 0.33, seamDark * 0.74)
+        b = lerp(b, baseB * 0.35, seamDark * 0.74)
+        outRough = lerp(outRough, 0.95, seamDark * 0.65)
+      }
+
+      // Signature subtle hand-sculpted weathered dimples on clean broad interior facets (2-3 sparse circular pits)
+      let dimpleGx = 0, dimpleGy = 0
+      if (opts.mode !== 'baseline' && detailMask > 0.55 && strataStrength > 0.01) {
+        const pits: readonly [number, number, number, number][] = [
+          [-0.22, 0.88, 0.44, 0.036],
+          [0.34, 1.18, 0.32, 0.030],
+          [-0.12, 1.48, -0.38, 0.032],
+        ]
+        const tx = tanX[pix], ty = tanY[pix], tz = tanZ[pix], tw = tanW[pix]
+        const bx = (nly * tz - nlz * ty) * tw
+        const by = (nlz * tx - nlx * tz) * tw
+        const bz = (nlx * ty - nly * tx) * tw
+        const bLen = Math.hypot(bx, by, bz) || 1
+        const bux = bx / bLen, buy = by / bLen, buz = bz / bLen
+        for (const [cxp, cyp, czp, rad] of pits) {
+          const dx = px - cxp, dy = py - cyp, dz = pz - czp
+          const d = Math.hypot(dx, dy, dz)
+          if (d < rad) {
+            const u = d / rad
+            const bowl = (1 - u * u) * (1 - u * u)
+            r *= 1 - bowl * 0.24
+            g *= 1 - bowl * 0.25
+            b *= 1 - bowl * 0.24
+            const rim = smoothstep(0.65, 0.92, u) * (1 - smoothstep(0.92, 1.0, u))
+            r = lerp(r, Math.min(255, r * 1.10 + 6), rim * 0.35)
+            g = lerp(g, Math.min(255, g * 1.08 + 5), rim * 0.35)
+            if (d > 1e-4) {
+              const slope = 0.055 * (1 - u * u) * u
+              const ux = dx / d, uy = dy / d, uz = dz / d
+              dimpleGx += (ux * tx + uy * ty + uz * tz) * slope
+              dimpleGy += (ux * bux + uy * buy + uz * buz) * slope
+            }
+          }
+        }
+      }
+
+      // Clean subtle matte clay tooth + dimple normal (<= ~3.4 deg — sculptural & crisp!)
+      if (opts.mode !== 'baseline' && detailMask > 0.02 && strataStrength > 0.01) {
+        const tx = tanX[pix], ty = tanY[pix], tz = tanZ[pix], tw = tanW[pix]
+        const bx = (nly * tz - nlz * ty) * tw
+        const by = (nlz * tx - nlx * tz) * tw
+        const bz = (nlx * ty - nly * tx) * tw
+        const bLen = Math.hypot(bx, by, bz) || 1
+        const bux = bx / bLen, buy = by / bLen, buz = bz / bLen
+        const eps = 0.009
+        const tC = fbm3(px * 6.5 + 1.3, py * 5.2 - 0.8, pz * 6.5 + 2.1, seed + 883, 1)
+        const tU = fbm3((px + tx * eps) * 6.5 + 1.3, (py + ty * eps) * 5.2 - 0.8, (pz + tz * eps) * 6.5 + 2.1, seed + 883, 1)
+        const tV = fbm3((px + bux * eps) * 6.5 + 1.3, (py + buy * eps) * 5.2 - 0.8, (pz + buz * eps) * 6.5 + 2.1, seed + 883, 1)
+        const tScale = (0.00055 * strataStrength * detailMask) / eps
+        const gx = clamp(-(tU - tC) * tScale - dimpleGx, -0.060, 0.060)
+        const gy = clamp(-(tV - tC) * tScale - dimpleGy, -0.060, 0.060)
+        const invL = 1 / Math.hypot(gx, gy, 1)
+        const devDeg = (Math.acos(clamp(invL, -1, 1)) * 180) / Math.PI
+        if (devDeg > maxNormalDevDeg) maxNormalDevDeg = devDeg
+        normal[p4] = Math.round(clamp(gx * invL * 0.5 + 0.5, 0, 1) * 255)
+        normal[p4 + 1] = Math.round(clamp(gy * invL * 0.5 + 0.5, 0, 1) * 255)
+        normal[p4 + 2] = Math.round(clamp(invL * 0.5 + 0.5, 0, 1) * 255)
+        normal[p4 + 3] = 255
+      } else {
+        normal[p4] = 128; normal[p4 + 1] = 128; normal[p4 + 2] = 255; normal[p4 + 3] = 255
+      }
+
+      if (inNotch) {
+        diagnostic[p4] = 56; diagnostic[p4 + 1] = 178; diagnostic[p4 + 2] = 104; diagnostic[p4 + 3] = 255
+      } else if (inBevel) {
+        diagnostic[p4] = 56; diagnostic[p4 + 1] = 168; diagnostic[p4 + 2] = 204; diagnostic[p4 + 3] = 255
+      } else if (detailMask < 0.35) {
+        diagnostic[p4] = 228; diagnostic[p4 + 1] = 176; diagnostic[p4 + 2] = 74; diagnostic[p4 + 3] = 255
+      } else {
+        diagnostic[p4] = 186; diagnostic[p4 + 1] = 116; diagnostic[p4 + 2] = 84; diagnostic[p4 + 3] = 255
+      }
+
+      const aoByte = Math.round(clamp(outAo, 0, 1) * 255)
+      ao[p4] = aoByte; ao[p4 + 1] = aoByte; ao[p4 + 2] = aoByte; ao[p4 + 3] = 255
+      const rghByte = Math.round(clamp(outRough, 0.04, 0.99) * 255)
+      roughness[p4] = rghByte; roughness[p4 + 1] = rghByte; roughness[p4 + 2] = rghByte; roughness[p4 + 3] = 255
+      albedo[p4] = Math.round(clamp(r, 0, 255))
+      albedo[p4 + 1] = Math.round(clamp(g, 0, 255))
+      albedo[p4 + 2] = Math.round(clamp(b, 0, 255))
+      albedo[p4 + 3] = 255
+      continue
+    }
 
     // --- PhotoCraft PBR Mode: Triplanar Stylized Sandstone Cliff + Inset Velvet Terrace Moss ---
     if (usePhotoCraft && pcStone) {

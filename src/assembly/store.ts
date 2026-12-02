@@ -45,6 +45,120 @@ export interface AssemblySceneStore {
 
 const DEFAULT_STORAGE_KEY = 'vegetation-studio:assembly-scenes:v1'
 const SAFE_THUMB_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/
+const SCENES_IDB_NAME = 'vegetation-studio-scenes-db'
+const SCENES_IDB_STORE = 'scenes'
+
+function stripHeavyInlinePayloads(sceneList: SavedAssemblyScene[], stripThumb: boolean): SavedAssemblyScene[] {
+  return sceneList.map(entry => ({
+    ...entry,
+    ...(stripThumb ? { thumbnail: '' } : {}),
+    scene: {
+      ...entry.scene,
+      items: entry.scene.items.map(it => {
+        if (it.kind !== 'glb-host') return it
+        const p = it.payload as unknown as Record<string, unknown>
+        if (!('glbBase64' in p) && !('dataBase64' in p)) return it
+        const { glbBase64: _g, dataBase64: _d, ...restPayload } = p
+        void _g; void _d
+        return { ...it, payload: restPayload as unknown as typeof it.payload }
+      }),
+    },
+  }))
+}
+
+function countGlbInlinePayloads(scene: AssemblySceneSpec): number {
+  let n = 0
+  for (const it of scene.items) {
+    if (it.kind !== 'glb-host') continue
+    const p = it.payload as unknown as Record<string, unknown>
+    if (typeof p.glbBase64 === 'string' && p.glbBase64.length > 0) n++
+    if (typeof p.dataBase64 === 'string' && p.dataBase64.length > 0) n++
+  }
+  return n
+}
+
+function mergeSceneLists(a: SavedAssemblyScene[], b: SavedAssemblyScene[]): SavedAssemblyScene[] {
+  const map = new Map<string, SavedAssemblyScene>()
+  for (const item of [...a, ...b]) {
+    const prev = map.get(item.id)
+    if (!prev || (item.updatedAt || '') > (prev.updatedAt || '')) {
+      map.set(item.id, item)
+    } else if ((item.updatedAt || '') === (prev.updatedAt || '')) {
+      const itemFull = countGlbInlinePayloads(item.scene)
+      const prevFull = countGlbInlinePayloads(prev.scene)
+      const winner = itemFull >= prevFull ? item : prev
+      const loser = winner === item ? prev : item
+      map.set(item.id, {
+        ...winner,
+        thumbnail: winner.thumbnail || loser.thumbnail,
+      })
+    }
+  }
+  return [...map.values()].sort((x, y) => (y.updatedAt || '').localeCompare(x.updatedAt || ''))
+}
+
+async function writeScenesIdb(key: string, data: SavedAssemblyScene[]): Promise<boolean> {
+  if (typeof indexedDB === 'undefined') return false
+  return new Promise<boolean>(resolve => {
+    try {
+      const req = indexedDB.open(SCENES_IDB_NAME, 1)
+      req.onupgradeneeded = () => {
+        const db = req.result
+        if (!db.objectStoreNames.contains(SCENES_IDB_STORE)) {
+          db.createObjectStore(SCENES_IDB_STORE)
+        }
+      }
+      req.onsuccess = () => {
+        const db = req.result
+        try {
+          const tx = db.transaction(SCENES_IDB_STORE, 'readwrite')
+          tx.objectStore(SCENES_IDB_STORE).put(data, key)
+          tx.oncomplete = () => { db.close(); resolve(true) }
+          tx.onerror = () => { db.close(); resolve(false) }
+          tx.onabort = () => { db.close(); resolve(false) }
+        } catch {
+          db.close(); resolve(false)
+        }
+      }
+      req.onerror = () => resolve(false)
+    } catch {
+      resolve(false)
+    }
+  })
+}
+
+async function readScenesIdb(key: string): Promise<SavedAssemblyScene[] | undefined> {
+  if (typeof indexedDB === 'undefined') return undefined
+  return new Promise(resolve => {
+    try {
+      const req = indexedDB.open(SCENES_IDB_NAME, 1)
+      req.onupgradeneeded = () => {
+        const db = req.result
+        if (!db.objectStoreNames.contains(SCENES_IDB_STORE)) {
+          db.createObjectStore(SCENES_IDB_STORE)
+        }
+      }
+      req.onsuccess = () => {
+        const db = req.result
+        try {
+          const tx = db.transaction(SCENES_IDB_STORE, 'readonly')
+          const getReq = tx.objectStore(SCENES_IDB_STORE).get(key)
+          getReq.onsuccess = () => {
+            const res = Array.isArray(getReq.result) ? (getReq.result as SavedAssemblyScene[]) : undefined
+            db.close()
+            resolve(res)
+          }
+          getReq.onerror = () => { db.close(); resolve(undefined) }
+        } catch {
+          db.close(); resolve(undefined)
+        }
+      }
+      req.onerror = () => resolve(undefined)
+    } catch {
+      resolve(undefined)
+    }
+  })
+}
 
 function makeSceneId() {
   return `scene-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
@@ -116,18 +230,23 @@ export function createAssemblySceneStore(options: AssemblySceneStoreOptions = {}
     }
   }
 
-  const writeLocal = () => {
-    if (!storage) return
+  const writeLocal = (snapshot: SavedAssemblyScene[]): boolean => {
+    if (!storage) return false
+    const slim = stripHeavyInlinePayloads(snapshot, false)
     try {
-      storage.setItem(storageKey, JSON.stringify({ schemaVersion: 1, items }))
+      storage.setItem(storageKey, JSON.stringify({ schemaVersion: 1, items: slim }))
+      return true
     } catch {
-      // Strip thumbnails on localStorage quota pressure (disk file keeps full data)
+      // Strip thumbnails on localStorage quota pressure (IndexedDB & disk file keep full data)
       try {
         storage.setItem(storageKey, JSON.stringify({
           schemaVersion: 1,
-          items: items.map(x => ({ ...x, thumbnail: '' })),
+          items: stripHeavyInlinePayloads(snapshot, true),
         }))
-      } catch {}
+        return true
+      } catch {
+        return false
+      }
     }
   }
 
@@ -163,8 +282,12 @@ export function createAssemblySceneStore(options: AssemblySceneStoreOptions = {}
       const res = await writeRemote(snapshot)
       if (!res.ok) throw new Error(`场景案例写入本地磁盘失败：${res.error || '服务不可用'}`)
     } else {
-      writeLocal()
-      await writeRemote(snapshot)
+      const idbOk = await writeScenesIdb(storageKey, snapshot)
+      const localOk = writeLocal(snapshot)
+      const remoteRes = await writeRemote(snapshot)
+      if (!idbOk && !localOk && !remoteRes.ok) {
+        throw new Error('本地存储空间已满，无法保存场景案例（请清理浏览器存储或连接本地文件服务）')
+      }
     }
     notify()
   }
@@ -187,6 +310,14 @@ export function createAssemblySceneStore(options: AssemblySceneStoreOptions = {}
   items = readLocal()
 
   const initPromise = (async () => {
+    const idbRaw = await readScenesIdb(storageKey)
+    if (idbRaw && idbRaw.length > 0) {
+      const idbItems = parseList(idbRaw)
+      if (idbItems.length > 0) {
+        items = items.length === 0 ? idbItems : mergeSceneLists(items, idbItems)
+        notify()
+      }
+    }
     if (!apiUrl || !fetcher) return
     try {
       const resp = await fetcher(apiUrl, { cache: 'no-cache' })
@@ -221,7 +352,8 @@ export function createAssemblySceneStore(options: AssemblySceneStoreOptions = {}
         }
       }
       items = [...byId.values()].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''))
-      writeLocal()
+      void writeScenesIdb(storageKey, items)
+      writeLocal(items)
       if (pushedLocal) await writeRemote(items)
       notify()
     } catch {

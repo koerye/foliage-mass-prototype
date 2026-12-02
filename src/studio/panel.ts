@@ -5,7 +5,7 @@ import { CrownEnvelope, evalProfileCurve } from '../tree/envelope'
 import { lodPresets } from '../tree/optimize'
 import {
   botanicalLayoutLabels, botanicalLayouts,
-  defaultAccents, defaultLeafNormalEdit, defaultTrunkSculpt, isWoodSculptActive,
+  defaultAccents, defaultLeafNormalEdit, defaultTrunkSculpt, defaultUnderwater, defaultVine, isWoodSculptActive,
   woodSculptStyleIds, woodSculptStyleMeta,
   type TreeKind, type TreeSpec, type TrunkSculptSpec, type WoodSculptStyleId,
 } from '../tree/spec'
@@ -400,6 +400,90 @@ export const sections: Section[] = [
     r('botanical.aoStrength', '层次暗影 AO', 0, .9, .02),
     r('botanical.alphaCutoff', 'Alpha 裁切', .1, .85, .01),
   ] },
+  { title: '水底植物 · 形态与材质', kinds: ['underwater'], open: true,
+    extra: '<p class="s-note">程序化 3D 水底植物：带状海带（S 形波纹+中肋）、分枝珊瑚（多级圆梢）与管状海绵（中空管腔+椭圆孔洞 PBR）。</p>', fields: [
+    { path: 'underwater.morph', label: '水底形态', type: 'select', options: [
+      ['kelp', '带状海草 / 海带'],
+      ['coral', '分枝珊瑚'],
+      ['sponge', '管状海绵'],
+    ] },
+    r('underwater.count', '主株 / 管枝数量', 1, 20, 1),
+    r('underwater.height', '整体高度 m', .30, 4.00, .05),
+    r('underwater.spread', '水平冠幅 m', .12, 1.80, .02),
+    r('underwater.thickness', '带宽 / 粗细 m', .020, .300, .005),
+    r('underwater.wave', '波动 / 弯曲度', 0, 1, .02),
+    r('underwater.branchLevels', '分叉层级 / 错落度', 1, 4, 1),
+    r('underwater.tipRoundness', '梢端圆润 / 管口倒角', 0, 1, .02),
+    r('underwater.poreStrength', '孔洞 / 微纹理强度', 0, 1, .02),
+    { path: 'underwater.baseStyle', label: '基座形态', type: 'select', options: [
+      ['pebbles', '圆润碎石基座'],
+      ['sand-mound', '金沙丘基座'],
+      ['none', '无基座'],
+    ] },
+    r('underwater.pebbleCount', '基座碎石数', 0, 8, 1, '', s => s.underwater?.baseStyle === 'pebbles'),
+    r('underwater.basalGrass', '基部短海草簇', 0, 16, 1),
+    { path: 'underwater.colorBase', label: '基部暗色', type: 'color' },
+    { path: 'underwater.colorMid', label: '主体正色', type: 'color' },
+    { path: 'underwater.colorTip', label: '梢端 / 管口亮色', type: 'color' },
+    { path: 'underwater.baseColor', label: '基座岩沙色', type: 'color', when: s => s.underwater?.baseStyle !== 'none' },
+    { path: 'underwater.grassColor', label: '基部海草色', type: 'color', when: s => (s.underwater?.basalGrass ?? 0) > 0 },
+    r('underwater.roughness', '表面粗糙度', .05, 1.00, .01),
+    r('underwater.aoStrength', '深腔 / 根部 AO', 0, 1, .02),
+  ] },
+  { title: '藤蔓 · 形态与攀爬', kinds: ['vine'], open: true,
+    extra: `<div class="vine-host-box" id="vine-host-box">
+      <div class="vine-host-row">
+        <input id="vine-host-file" type="file" accept=".glb,.gltf,model/gltf-binary,model/gltf+json" data-vine-host hidden>
+        <button type="button" id="vine-host-import" class="primary">📦 导入宿主 GLB/glTF</button>
+        <button type="button" id="vine-paths-reset" title="清空当前路径控制点，按当前宿主重新自动缠绕">↻ 重生路径</button>
+      </div>
+      <div class="vine-host-status" id="vine-host-status" role="status" aria-live="polite">当前宿主：树木主干</div>
+      <label class="s-field s-check" id="vine-export-host-row" title="导出 GLB/glTF/FBX 时将当前预览宿主模型与藤蔓一同导出">
+        <span>导出含宿主</span><input type="checkbox" id="vine-export-host"><i></i>
+      </label>
+    </div>`, fields: [
+    { path: 'vine.style', label: '藤蔓品种', type: 'select', options: [
+      ['lush-ivy', '常春藤 · 浓密垂蔓'],
+      ['mixed-creeper', '攀爬藤 · 花叶交织'],
+      ['sparse-tendril', '雕塑藤 · 疏叶卷须'],
+    ] },
+    { path: 'vine.hostKind', label: '预览宿主', type: 'select', options: [
+      ['none', '无宿主（自由螺旋）'],
+      ['pillar', '雕花石柱'],
+      ['tree', '树木主干'],
+      ['rock', '风格化岩石'],
+      ['wall', '砌石墙体'],
+      ['custom-glb', '自定义 GLB/glTF 宿主'],
+    ] },
+    r('vine.hostSeed', '宿主种子', 0, 999999, 1),
+    r('vine.strandCount', '主蔓枝数', 1, 6, 1),
+    r('vine.stemRadius', '主茎粗细 m', .005, .08, .001),
+    r('vine.tipTaper', '梢端收细', .05, 1.0, .01),
+    r('vine.stemTwist', '螺旋缠绕扭转', 0, 1.5, .01),
+    r('vine.stemWobble', '枝茎自然弯曲', 0, 1, .01),
+    r('vine.wrapTightness', '缠绕贴面紧度', 0, 1, .01, '越高越紧贴宿主表面，越低则形成更多悬垂弧段'),
+    r('vine.surfaceClearance', '离面微间隙', 0, 2, .01, '主茎相对宿主表面的法向悬浮偏移倍率'),
+    r('vine.tendrilCount', '卷须数量', 0, 24, 1),
+    r('vine.tendrilLength', '卷须长度 m', .08, 1.5, .01),
+    r('vine.tendrilCurl', '卷须螺旋卷曲', 0, 1.5, .01),
+    { path: 'vine.stemColorBase', label: '基部老茎色', type: 'color' },
+    { path: 'vine.stemColorTip', label: '新梢嫩茎色', type: 'color' },
+  ] },
+  { title: '藤蔓 · 叶片与花朵', kinds: ['vine'], open: true, fields: [
+    r('vine.leafSparsity', '树叶稀疏度', 0, 1, .01, '0 = 浓密覆叶，1 = 极稀疏露茎（严格单调递减）'),
+    r('vine.leafSize', '叶片大小 m', .03, .5, .01),
+    r('vine.leafSizeVariance', '叶大小随机', 0, .8, .01),
+    r('vine.clumpiness', '叶簇聚团度', 0, 1, .01, '越高越呈簇团分布，越低越均匀沿茎排列'),
+    r('vine.leafScaleEndRatio', '梢端叶缩放比', .25, 1.2, .01),
+    { path: 'vine.leafTintInner', label: '内层背阴叶色', type: 'color' },
+    { path: 'vine.leafTintOuter', label: '外层向阳叶色', type: 'color' },
+    r('vine.flowerDensity', '花朵密度', 0, 1, .01),
+    r('vine.flowerSize', '花朵尺寸 m', .02, .35, .005),
+    { path: 'vine.flowerColor', label: '花瓣主色', type: 'color' },
+    { path: 'vine.flowerCenterColor', label: '花蕊中心色', type: 'color' },
+    r('vine.tintVariance', '明度随机', 0, 1, .01),
+    r('vine.alphaCutoff', 'Alpha 裁切', .05, .9, .01),
+  ] },
   { title: '花丛模板（带杆 / 纯花）', kinds: ['flowerbed'], open: true,
     extra: textureRow('blossom', '单朵花贴图', '带 Alpha 的 PNG/WebP（单朵花居中）；取消勾选「显示植物杆」即可切换为纯花版本') +
       textureRow('stemLeaf', '茎叶贴图（Alpha）', '带 Alpha 的 PNG/WebP（叶柄朝下），用于带杆模式下的花茎叶片') +
@@ -497,7 +581,7 @@ export function panelHtml() {
   return sections.map(section => `<details class="s-section" ${section.open ? 'open' : ''} ${section.kinds ? `data-kinds="${section.kinds}"` : ''}>
     <summary>${section.title}</summary>${section.extra ?? ''}${section.fields.map(field => {
       const kinds = kindsOf(field)
-      const attrs = `data-path="${field.path}" ${kinds ? `data-kinds="${kinds}"` : ''}`
+      const attrs = `data-field="${field.path}" ${kinds ? `data-kinds="${kinds}"` : ''}`
       if (field.type === 'select') return `<label class="s-field" ${attrs} title="${field.hint ?? ''}"><span></span><select data-path="${field.path}">${(field.options ?? []).map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select><i></i></label>`
       if (field.type === 'checkbox') return `<label class="s-field s-check" ${attrs} title="${field.hint ?? ''}"><span></span><input type="checkbox" data-path="${field.path}"><i></i></label>`
       if (field.type === 'color') return `<label class="s-field" ${attrs} title="${field.hint ?? ''}"><span></span><input type="color" data-path="${field.path}"><i></i></label>`
@@ -511,6 +595,12 @@ export function getPath(spec: TreeSpec, path: string): unknown {
   const parts = path.split('.')
   if (parts[0] === 'accents' && !spec.accents) {
     return (defaultAccents as unknown as Record<string, unknown>)[parts[1]]
+  }
+  if (parts[0] === 'underwater' && !spec.underwater) {
+    return (defaultUnderwater as unknown as Record<string, unknown>)[parts[1]]
+  }
+  if (parts[0] === 'vine' && !spec.vine) {
+    return (defaultVine as unknown as Record<string, unknown>)[parts[1]]
   }
   if (parts[0] === 'normalEdit' && !spec.normalEdit) {
     return (defaultLeafNormalEdit() as unknown as Record<string, unknown>)[parts[1]]
@@ -532,9 +622,13 @@ export function setPath(spec: TreeSpec, path: string, value: unknown): TreeSpec 
   const [group, key] = parts as [keyof TreeSpec, string]
   const base = group === 'accents'
     ? { ...defaultAccents, ...(spec.accents ?? {}) }
-    : group === 'normalEdit'
-      ? { ...defaultLeafNormalEdit(), ...(spec.normalEdit ?? {}) }
-      : (spec[group] as object)
+    : group === 'underwater'
+      ? { ...defaultUnderwater, ...(spec.underwater ?? {}) }
+      : group === 'vine'
+        ? { ...defaultVine, ...(spec.vine ?? {}) }
+        : group === 'normalEdit'
+          ? { ...defaultLeafNormalEdit(), ...(spec.normalEdit ?? {}) }
+          : (spec[group] as object)
   return { ...spec, [group]: { ...base, [key]: value } }
 }
 
@@ -722,8 +816,8 @@ export function bindPanel(root: HTMLElement, get: () => TreeSpec, set: (path: st
   const sync = () => {
     const spec = get()
     for (const el of root.querySelectorAll<HTMLElement>('[data-kinds]')) el.hidden = !el.dataset.kinds!.split(',').includes(spec.kind)
-    for (const label of root.querySelectorAll<HTMLElement>('label.s-field[data-path]')) {
-      const field = fieldFor(label.dataset.path!, spec.kind)
+    for (const label of root.querySelectorAll<HTMLElement>('label.s-field[data-field]')) {
+      const field = fieldFor(label.dataset.field!, spec.kind)
       if (field) {
         label.querySelector('span')!.textContent = labelFor(field, spec.kind) ?? ''
         const kindsMatch = !label.dataset.kinds || label.dataset.kinds.split(',').includes(spec.kind)

@@ -2,6 +2,7 @@
 // Supports unlimited independent trees, shrubs, flowers, grass, rocks, and multi-part AI scenes
 // positioned freely on a configurable painterly diorama ground tile.
 import { leafTextureSources, parseAiScene, type AiSceneSpec, type LeafTextureSource } from '../ai/scene'
+import { getClayPreset, isClayArchetype, parseClaySpec, type ClayAssetSpec } from '../clay/spec'
 import type { PolyCsgPresetId } from '../rock-v2/poly-csg'
 import type { PolyPbrMode } from '../rock-v2/poly-pbr'
 import { parseRockSpec, type RockSpec } from '../rock/spec'
@@ -9,7 +10,27 @@ import { parseSavedTextureMap, type SavedTextureMap } from '../studio/texture-se
 import { parseTreeSpec, type TreeSpec } from '../tree/spec'
 import { lightingPresets, type LightingPreset } from '../viewport'
 
-export type AssemblyAssetKind = 'tree' | 'rock' | 'rock-c2' | 'ai'
+export type AssemblyAssetKind = 'tree' | 'rock' | 'rock-c2' | 'clay' | 'ai' | 'glb-host' | 'wall-host'
+
+export interface GlbHostSpec {
+  version: 1
+  name: string
+  filename: string
+  assetKey: string
+  byteLength: number
+  normalizeHeight?: number
+  /** Optional base64 ONLY for portable .scene.json / disk scenes <= 12 MB; stripped before localStorage mirror. */
+  glbBase64?: string
+}
+
+export interface WallHostSpec {
+  version: 1
+  name: string
+  width: number
+  height: number
+  thickness: number
+  seed: number
+}
 
 export interface PolyCRockSpec {
   version: 1
@@ -28,6 +49,8 @@ export const polyCRockPresetIds: readonly PolyCsgPresetId[] = [
   'sandstone-ledge-c2',
   'block-bluff-c2',
   'terraced-moss-bluff-c2',
+  'limestone-pebble-c2',
+  'terracotta-monolith-c2',
 ] as const
 
 export const polyCRockPresets: Record<PolyCsgPresetId, { name: string; subtitle: string; canonicalSeed: number }> = {
@@ -46,11 +69,21 @@ export const polyCRockPresets: Record<PolyCsgPresetId, { name: string; subtitle:
     subtitle: '13 块非正交 Manifold 水密并集 · 阶面内缩苔藓 512 PBR',
     canonicalSeed: 7301,
   },
+  'limestone-pebble-c2': {
+    name: '乳白苔斑石灰岩 · C2',
+    subtitle: '3 石水密柔倒角石灰岩簇 · 水彩浅灰绿苔斑 512 PBR',
+    canonicalSeed: 6204,
+  },
+  'terracotta-monolith-c2': {
+    name: '竖向裂隙红褐崖柱 · C2',
+    subtitle: '7 柱互锁竖向裂隙崖石 · 红褐砂岩 512 PBR',
+    canonicalSeed: 8420,
+  },
 }
-export type AssemblyCategory = 'tree' | 'deadwood' | 'shrub' | 'grass' | 'flower' | 'rock' | 'scene'
+export type AssemblyCategory = 'tree' | 'deadwood' | 'shrub' | 'grass' | 'flower' | 'aquatic' | 'vine' | 'rock' | 'clay' | 'scene'
 export type GroundStyle = 'diorama-path' | 'diorama-meadow' | 'studio' | 'none'
 export type PathLayout = 'birch-curve' | 'boulder-trail' | 'straight' | 'none'
-export type BackdropTheme = 'diorama-dark' | 'ghibli' | 'neutral' | 'forest' | 'sakura' | 'celestial'
+export type BackdropTheme = 'diorama-dark' | 'ghibli' | 'neutral' | 'forest' | 'sakura' | 'celestial' | 'underwater'
 export type AssemblyBarkStyle = 'default' | 'birch' | 'driftwood' | 'moss'
 export type AssemblyCameraPreset = 'iso' | 'illustration' | 'front' | 'side' | 'top'
 export type RefCompareMode = 'off' | 'pip' | 'wipe' | 'overlay' | 'split'
@@ -129,12 +162,18 @@ export interface AssemblyItem {
   position: [number, number, number]
   rotation: [number, number, number]
   scale: [number, number, number]
+  hostItemId?: string
   barkStyle?: AssemblyBarkStyle
   crownStyle?: 'painted'
   treeForm?: 'meadow-birch'
   leafTexture?: LeafTextureSource
   customTextures?: SavedTextureMap
-  payload: TreeSpec | RockSpec | PolyCRockSpec | AiSceneSpec
+  payload: TreeSpec | RockSpec | PolyCRockSpec | ClayAssetSpec | AiSceneSpec | GlbHostSpec | WallHostSpec
+}
+
+export type ClayAssemblyItem = AssemblyItem & {
+  kind: 'clay'
+  payload: ClayAssetSpec
 }
 
 export interface AssemblySceneSpec {
@@ -161,6 +200,7 @@ export const backdropMeta: Record<BackdropTheme, { label: string; bg: string; li
   forest: { label: '森林冷影', bg: '#e8eeea', lighting: 'forest' },
   sakura: { label: '樱花柔光', bg: '#f7f2f4', lighting: 'sakura' },
   celestial: { label: '仙韵青岚', bg: '#d7e7e0', lighting: 'celestial' },
+  underwater: { label: '深海珊瑚光', bg: '#0c2736', lighting: 'underwater' },
 }
 
 export const categoryLabels: Record<AssemblyCategory, string> = {
@@ -169,7 +209,10 @@ export const categoryLabels: Record<AssemblyCategory, string> = {
   shrub: '灌木',
   grass: '草丛',
   flower: '花卉',
+  aquatic: '水植物',
+  vine: '藤蔓',
   rock: '石头',
+  clay: '粘土',
   scene: '组合',
 }
 
@@ -179,7 +222,10 @@ export const categoryIcons: Record<AssemblyCategory, string> = {
   shrub: '🌿',
   grass: '🌱',
   flower: '✿',
+  aquatic: '🪷',
+  vine: '🪴',
   rock: '🪨',
+  clay: '🍄',
   scene: '✦',
 }
 
@@ -267,14 +313,16 @@ export function inferCategoryFromTree(spec: TreeSpec): AssemblyCategory {
     return 'grass'
   }
   if (spec.kind === 'grass' || spec.kind === 'fern') return 'grass'
-  if (spec.kind === 'flowerbed' || spec.kind === 'lotus') return 'flower'
+  if (spec.kind === 'lotus' || spec.kind === 'underwater') return 'aquatic'
+  if (spec.kind === 'vine') return 'vine'
+  if (spec.kind === 'flowerbed') return 'flower'
   if (spec.kind === 'bamboo') return 'tree'
   if (spec.kind === 'broadleaf') {
     const noLeaves = spec.leaves.leavesPerTwig <= 0 && spec.leaves.clumpFill <= 0 && spec.leaves.twigLength <= 0.01
     if (noLeaves) return 'deadwood'
     if (spec.trunk.height <= 2.3 && spec.crown.base <= 0.18) return 'shrub'
   }
-  if (spec.kind === 'conifer' && spec.trunk.height <= 2.2) return 'shrub'
+  if (spec.kind === 'conifer' && spec.trunk.height <= 2.5) return 'shrub'
   return 'tree'
 }
 
@@ -293,6 +341,7 @@ export function createTreeItem(
     position: opts.position ? [...opts.position] : [0, 0, 0],
     rotation: opts.rotation ? [...opts.rotation] : [0, 0, 0],
     scale: opts.scale ? [...opts.scale] : [1, 1, 1],
+    ...(opts.hostItemId ? { hostItemId: opts.hostItemId } : {}),
     ...(opts.barkStyle && opts.barkStyle !== 'default' ? { barkStyle: opts.barkStyle } : {}),
     ...(opts.crownStyle === 'painted' ? { crownStyle: opts.crownStyle } : {}),
     ...(opts.treeForm === 'meadow-birch' && cloned.kind === 'broadleaf' ? { treeForm: opts.treeForm } : {}),
@@ -326,6 +375,13 @@ export function defaultPolyCRockSpec(
   overrides: Partial<PolyCRockSpec> = {},
 ): PolyCRockSpec {
   const meta = polyCRockPresets[preset] ?? polyCRockPresets['sandstone-ledge-c2']
+  const defaultBaseColor = preset === 'limestone-pebble-c2'
+    ? '#f4f1e6'
+    : preset === 'terracotta-monolith-c2'
+      ? '#ad6640'
+      : preset === 'terraced-moss-bluff-c2'
+        ? '#cfa87d'
+        : '#caa57c'
   return {
     version: 1,
     preset,
@@ -336,7 +392,7 @@ export function defaultPolyCRockSpec(
     bevelScale: 1.0,
     notchDepth: 1.0,
     strataStrength: 1.0,
-    baseColor: preset === 'terraced-moss-bluff-c2' ? '#cfa87d' : '#caa57c',
+    baseColor: defaultBaseColor,
     ...overrides,
   }
 }
@@ -387,6 +443,28 @@ export function createRockC2Item(
   }
 }
 
+export function createClayItem(
+  spec: ClayAssetSpec,
+  opts: Partial<Omit<AssemblyItem, 'kind' | 'payload'>> = {},
+): ClayAssemblyItem {
+  const parsed = parseClaySpec(spec)
+  const defaultName = parsed.mode === 'blueprint' && parsed.blueprint?.name
+    ? parsed.blueprint.name
+    : getClayPreset(parsed.archetype).name
+  return {
+    id: opts.id ?? makeItemId('clay'),
+    name: opts.name ?? defaultName,
+    kind: 'clay',
+    category: opts.category ?? 'clay',
+    visible: opts.visible ?? true,
+    locked: opts.locked ?? false,
+    position: opts.position ? [...opts.position] : [0, 0, 0],
+    rotation: opts.rotation ? [...opts.rotation] : [0, 0, 0],
+    scale: opts.scale ? [...opts.scale] : [1, 1, 1],
+    payload: parsed,
+  }
+}
+
 export function createAiItem(
   scene: AiSceneSpec,
   opts: Partial<Omit<AssemblyItem, 'kind' | 'payload'>> = {},
@@ -402,7 +480,111 @@ export function createAiItem(
     position: opts.position ? [...opts.position] : [0, 0, 0],
     rotation: opts.rotation ? [...opts.rotation] : [0, 0, 0],
     scale: opts.scale ? [...opts.scale] : [1, 1, 1],
+    ...(opts.hostItemId ? { hostItemId: opts.hostItemId } : {}),
     payload: cloned,
+  }
+}
+
+export function defaultWallHostSpec(overrides: Partial<WallHostSpec> = {}): WallHostSpec {
+  return {
+    version: 1,
+    name: '风化砖石老墙',
+    width: 3.4,
+    height: 2.6,
+    thickness: 0.45,
+    seed: 4107,
+    ...overrides,
+  }
+}
+
+export function parseWallHostSpec(raw: unknown): WallHostSpec {
+  const d = defaultWallHostSpec()
+  if (!raw || typeof raw !== 'object') return d
+  const o = raw as Record<string, unknown>
+  return {
+    version: 1,
+    name: typeof o.name === 'string' && o.name.trim() ? o.name.trim().slice(0, 64) : d.name,
+    width: clamp(o.width as number, 1.4, 8.0, d.width),
+    height: clamp(o.height as number, 1.2, 6.0, d.height),
+    thickness: clamp(o.thickness as number, 0.25, 1.4, d.thickness),
+    seed: Math.max(1, Math.round(clamp(o.seed as number, 1, 999999, d.seed))),
+  }
+}
+
+export function parseGlbHostSpec(raw: unknown): GlbHostSpec {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('无效的 GLB 宿主配置')
+  }
+  const o = raw as Record<string, unknown>
+  const filename = typeof o.filename === 'string' && o.filename.trim()
+    ? o.filename.trim().slice(0, 128)
+    : 'host.glb'
+  const assetKey = typeof o.assetKey === 'string' && o.assetKey.trim()
+    ? o.assetKey.trim().slice(0, 128)
+    : ''
+  const glbBase64 = typeof o.glbBase64 === 'string' && o.glbBase64.length > 0 && o.glbBase64.length <= 18_000_000
+    ? o.glbBase64
+    : (typeof o.dataBase64 === 'string' && o.dataBase64.length > 0 && o.dataBase64.length <= 18_000_000
+      ? o.dataBase64
+      : undefined)
+  if (!assetKey && !glbBase64) {
+    throw new Error('GLB 宿主缺少资产键名或内联数据')
+  }
+  const name = typeof o.name === 'string' && o.name.trim()
+    ? o.name.trim().slice(0, 64)
+    : filename.replace(/\.(glb|gltf)$/i, '')
+  const byteLength = typeof o.byteLength === 'number' && Number.isFinite(o.byteLength) && o.byteLength > 0
+    ? Math.round(o.byteLength)
+    : 0
+  const normalizeHeight = typeof o.normalizeHeight === 'number' && Number.isFinite(o.normalizeHeight)
+    ? clamp(o.normalizeHeight, 0.4, 16, 2.8)
+    : undefined
+  return {
+    version: 1,
+    name,
+    filename,
+    assetKey: assetKey || `glb-${name.slice(0, 24)}`,
+    byteLength,
+    ...(normalizeHeight !== undefined ? { normalizeHeight } : {}),
+    ...(glbBase64 ? { glbBase64 } : {}),
+  }
+}
+
+export function createGlbHostItem(
+  spec: GlbHostSpec,
+  opts: Partial<Pick<AssemblyItem, 'id' | 'name' | 'category' | 'position' | 'rotation' | 'scale' | 'visible' | 'locked'>> = {},
+): AssemblyItem {
+  const parsed = parseGlbHostSpec(spec)
+  return {
+    id: opts.id ?? makeItemId('glb-host'),
+    name: opts.name ?? parsed.name,
+    kind: 'glb-host',
+    category: opts.category ?? 'scene',
+    visible: opts.visible ?? true,
+    locked: opts.locked ?? false,
+    position: opts.position ? [...opts.position] : [0, 0, 0],
+    rotation: opts.rotation ? [...opts.rotation] : [0, 0, 0],
+    scale: opts.scale ? [...opts.scale] : [1, 1, 1],
+    payload: parsed,
+  }
+}
+
+export function createWallHostItem(
+  spec: WallHostSpec = defaultWallHostSpec(),
+  opts: Partial<Pick<AssemblyItem, 'id' | 'name' | 'category' | 'position' | 'rotation' | 'scale' | 'visible' | 'locked'>> = {},
+): AssemblyItem {
+  const parsed = parseWallHostSpec(spec)
+  return {
+    id: opts.id ?? makeItemId('wall-host'),
+    name: opts.name ?? parsed.name,
+    kind: 'wall-host',
+    category: opts.category ?? 'scene',
+    visible: opts.visible ?? true,
+    locked: opts.locked ?? false,
+    position: opts.position ? [...opts.position] : [0, 0, 0],
+    rotation: opts.rotation ? [...opts.rotation] : [0, 0, 0],
+    scale: opts.scale ? [...opts.scale] : [1, 1, 1],
+    payload: parsed,
   }
 }
 
@@ -429,25 +611,47 @@ export function parseAssemblyItem(raw: unknown): AssemblyItem | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const o = raw as Record<string, unknown>
   const kind: AssemblyAssetKind | undefined =
-    o.kind === 'tree' || o.kind === 'rock' || o.kind === 'rock-c2' || o.kind === 'ai' ? o.kind : undefined
-  if (!kind || !o.payload || typeof o.payload !== 'object') return undefined
+    o.kind === 'tree' || o.kind === 'rock' || o.kind === 'rock-c2' || o.kind === 'clay' || o.kind === 'ai' || o.kind === 'glb-host' || o.kind === 'wall-host'
+      ? o.kind
+      : undefined
+  const rawPayload = o.payload ?? (kind === 'clay' ? o.claySpec : undefined)
+  if (!kind || !rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) return undefined
   try {
     const payload = kind === 'tree'
-      ? parseTreeSpec(o.payload)
+      ? parseTreeSpec(rawPayload)
       : kind === 'rock'
-        ? parseRockSpec(o.payload)
+        ? parseRockSpec(rawPayload)
         : kind === 'rock-c2'
-          ? parsePolyCRockSpec(o.payload)
-          : parseAiScene(o.payload)
+          ? parsePolyCRockSpec(rawPayload)
+          : kind === 'clay'
+            ? parseClaySpec(rawPayload)
+            : kind === 'glb-host'
+              ? parseGlbHostSpec(rawPayload)
+              : kind === 'wall-host'
+                ? parseWallHostSpec(rawPayload)
+                : parseAiScene(rawPayload)
     const fallbackCat: AssemblyCategory =
-      kind === 'rock' || kind === 'rock-c2' ? 'rock' : kind === 'ai' ? 'scene' : inferCategoryFromTree(payload as TreeSpec)
+      kind === 'rock' || kind === 'rock-c2'
+        ? 'rock'
+        : kind === 'clay'
+          ? 'clay'
+          : kind === 'ai' || kind === 'glb-host' || kind === 'wall-host'
+            ? 'scene'
+            : inferCategoryFromTree(payload as TreeSpec)
     const category: AssemblyCategory = VALID_CATEGORIES.has(o.category as AssemblyCategory)
       ? (o.category as AssemblyCategory)
       : fallbackCat
+    const payloadName = 'name' in payload && typeof payload.name === 'string' ? payload.name : ''
+    const fallbackName = kind === 'clay'
+      ? getClayPreset((payload as ClayAssetSpec).archetype).name
+      : '场景资产'
     const name = typeof o.name === 'string' && o.name.trim()
       ? o.name.trim().slice(0, 64)
-      : (payload.name || '场景资产')
+      : (payloadName || fallbackName)
     const id = typeof o.id === 'string' && o.id.trim() ? o.id.trim().slice(0, 64) : makeItemId(kind)
+    const hostItemId = typeof o.hostItemId === 'string' && o.hostItemId.trim() && o.hostItemId.trim() !== id
+      ? o.hostItemId.trim().slice(0, 64)
+      : undefined
     const barkStyle = VALID_BARK_STYLES.has(o.barkStyle as AssemblyBarkStyle)
       ? (o.barkStyle as AssemblyBarkStyle)
       : undefined
@@ -465,6 +669,7 @@ export function parseAssemblyItem(raw: unknown): AssemblyItem | undefined {
       position: parseVec3(o.position, [0, 0, 0], -60, 60),
       rotation: parseVec3(o.rotation, [0, 0, 0], -360, 360),
       scale: parseVec3(o.scale, [1, 1, 1], 0.05, 12),
+      ...(hostItemId ? { hostItemId } : {}),
       ...(barkStyle && barkStyle !== 'default' ? { barkStyle } : {}),
       ...(kind === 'tree' && o.crownStyle === 'painted' ? { crownStyle: 'painted' as const } : {}),
       ...(kind === 'tree' && (payload as TreeSpec).kind === 'broadleaf' && o.treeForm === 'meadow-birch'
@@ -555,6 +760,11 @@ export function parseAssemblyScene(raw: unknown): AssemblySceneSpec {
     seenIds.add(parsed.id)
     items.push(parsed)
   }
+  for (const item of items) {
+    if (item.hostItemId && !seenIds.has(item.hostItemId)) {
+      delete item.hostItemId
+    }
+  }
   const reference = parseAssemblyReference(o.reference)
   const grassPaint = parseGrassPaint(o.grassPaint)
   const groundPaint = typeof o.groundPaint === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(o.groundPaint) && o.groundPaint.length <= 6_000_000
@@ -597,6 +807,11 @@ export function detectImportedAssetJson(raw: unknown):
     const c2 = parsePolyCRockSpec(raw)
     return { type: 'item', item: createRockC2Item(c2, { name: c2.name }) }
   }
+  if (typeof o.archetype === 'string' && (isClayArchetype(o.archetype) || o.archetype === 'clay-spreading-oak' || o.archetype === 'clay-custom')) {
+    const clay = parseClaySpec(raw)
+    const name = clay.mode === 'blueprint' && clay.blueprint?.name ? clay.blueprint.name : getClayPreset(clay.archetype).name
+    return { type: 'item', item: createClayItem(clay, { name }) }
+  }
   if (Array.isArray(o.parts)) {
     const ai = parseAiScene(raw)
     return { type: 'item', item: createAiItem(ai, { name: ai.name }) }
@@ -605,5 +820,5 @@ export function detectImportedAssetJson(raw: unknown):
     const tree = parseTreeSpec(raw)
     return { type: 'item', item: createTreeItem(tree, { name: tree.name }) }
   }
-  throw new Error('未能识别的资产 JSON（支持场景组装 JSON、树木 JSON、AI 场景 JSON、石头 .rock.json）')
+  throw new Error('未能识别的资产 JSON（支持场景组装 JSON、树木 JSON、粘土 JSON、AI 场景 JSON、石头 .rock.json）')
 }

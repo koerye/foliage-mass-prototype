@@ -1,6 +1,6 @@
 // Vegetation-aware polycount / LOD optimization presets and target-budget solver.
 import { MathUtils } from 'three'
-import { buildTree, type TreeTextures } from './assemble'
+import { buildTree, type BuildTreeOptions, type TreeTextures } from './assemble'
 import type { OptimizeSpec, TreeSpec } from './spec'
 
 export interface LodPreset {
@@ -38,10 +38,15 @@ export function optimizeAt(level: number, targetTriangles = 3000): OptimizeSpec 
  * count at or below `target` (preserving maximum visual fidelity for the budget).
  * Reuses a single cached skeleton & unreduced foliage placement via `remeshForOptimize`.
  */
-export function solveForTriangleBudget(spec: TreeSpec, textures: TreeTextures, target: number) {
+export function solveForTriangleBudget(
+  spec: TreeSpec,
+  textures: TreeTextures,
+  target: number,
+  buildOptions?: BuildTreeOptions,
+) {
   const goal = Math.max(100, Math.round(target))
   const baseOpt = optimizeAt(0, goal)
-  const asset = buildTree({ ...spec, optimize: baseOpt }, textures)
+  const asset = buildTree({ ...spec, optimize: baseOpt }, textures, buildOptions)
   try {
     const before = asset.stats.triangles
     if (before <= goal) return { optimize: baseOpt, before, after: before, reached: true }
@@ -51,7 +56,7 @@ export function solveForTriangleBudget(spec: TreeSpec, textures: TreeTextures, t
       if (asset.remeshForOptimize(nextSpec)) {
         return { opt, triangles: asset.stats.triangles }
       }
-      const fallback = buildTree(nextSpec, textures)
+      const fallback = buildTree(nextSpec, textures, buildOptions)
       const triangles = fallback.stats.triangles
       fallback.dispose()
       return { opt, triangles }

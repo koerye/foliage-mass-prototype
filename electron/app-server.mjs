@@ -8,6 +8,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
+import { attachBlenderBridgeMiddleware } from '../scripts/blender-bridge-plugin.mjs'
 import { attachPresetsMiddleware } from '../scripts/presets-plugin.mjs'
 import { attachTexturesMiddleware } from '../scripts/textures-plugin.mjs'
 import { handleMcpJsonRpc } from '../mcp/tools.mjs'
@@ -171,17 +172,30 @@ function serveStaticFile(distDir, req, res) {
   }
 }
 
+const CHROMIUM_UNSAFE_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
+  87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
+  139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540,
+  548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049,
+  3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
+])
+
 export async function startAppServer({
   distDir,
   dataDir,
   preferredPort = 27890,
   appVersion = '1.0.0',
+  addonPath,
   onBridgeCommand,
 }) {
   const token = crypto.randomBytes(24).toString('hex')
   const runner = createMiddlewareRunner()
   attachPresetsMiddleware(runner, dataDir)
   attachTexturesMiddleware(runner, dataDir)
+  attachBlenderBridgeMiddleware(runner, dataDir, {
+    projectRoot: path.resolve(distDir, '..'),
+    addonPath,
+  })
 
   const server = http.createServer(async (req, res) => {
     const pathname = (req.url || '/').split('?')[0]
@@ -279,11 +293,31 @@ export async function startAppServer({
     server.listen(port, '127.0.0.1')
   })
 
+  const listenSafeEphemeral = async () => {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const candidate = await listenOn(0)
+      if (!CHROMIUM_UNSAFE_PORTS.has(candidate)) return candidate
+      await new Promise(resolve => server.close(() => resolve()))
+    }
+    throw new Error('Unable to bind a Chromium-safe ephemeral localhost port')
+  }
+
+  const normalizedPreferred = (
+    Number.isInteger(preferredPort) &&
+    preferredPort >= 0 &&
+    preferredPort <= 65535 &&
+    !CHROMIUM_UNSAFE_PORTS.has(preferredPort)
+  ) ? preferredPort : 0
+
   let port
-  try {
-    port = await listenOn(preferredPort)
-  } catch {
-    port = await listenOn(0)
+  if (normalizedPreferred === 0) {
+    port = await listenSafeEphemeral()
+  } else {
+    try {
+      port = await listenOn(normalizedPreferred)
+    } catch {
+      port = await listenSafeEphemeral()
+    }
   }
 
   return {

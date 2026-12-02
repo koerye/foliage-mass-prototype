@@ -1,7 +1,7 @@
 // Shared SpeedTree-style Node Edit + Crown Sculpt toolbar markup & bindings
 // used identically by Classic Studio (broadleaf.html) and AI Mode (ai.html).
 import type { CrownHandle, LeafNormalMode, TreeSpec } from '../tree/spec'
-import type { CrownEditor, EditSubMode, LeafTool, NormalTool, SelectedBranchInfo } from './editor'
+import type { CrownEditor, EditSubMode, LeafTool, NormalTool, SelectedBranchInfo, VinePathTool } from './editor'
 
 const fmt = new Intl.NumberFormat('zh-CN')
 
@@ -13,6 +13,7 @@ export function editToolsHtml(toggleLabel = '✎ 节点编辑'): string {
     <div class="st-mode-tabs" role="tablist" aria-label="编辑子模式">
       <button type="button" data-edit-sub="nodes" aria-pressed="true" title="SpeedTree 模式：直接点选三维枝干，拖拽弯弧/金色柄/曲线节点精细编辑">❖ 枝干</button>
       <button type="button" data-edit-sub="crown" aria-pressed="false" title="树冠包络控制点与裸枝区塑形">◎ 树冠</button>
+      <button type="button" data-edit-sub="vine-path" aria-pressed="false" hidden title="交互式编辑 3D 藤蔓路径控制点（添加 / 拖拽贴面 / 删点 / Ctrl+Z）">🌿 路径</button>
       <button type="button" data-edit-sub="leaves" aria-pressed="false" title="直接编辑树叶：3D 种植可拖拽补叶簇、增密/疏剪/放大缩小/局部染色笔刷">🍃 树叶</button>
       <button type="button" data-edit-sub="normals" aria-pressed="false" title="树叶自定义法线编辑：拖拽 3D 法线球心、树冠局部法线笔刷、RGB 法线视图与 3D 法线向量">↗ 法线</button>
     </div>
@@ -69,6 +70,48 @@ export function editToolsHtml(toggleLabel = '✎ 节点编辑'): string {
       </div>
       <label class="edit-radius" id="radius-row" hidden><span>影响半径</span><input id="handle-radius" type="range" min=".2" max="6" step=".05"><output id="handle-radius-out"></output></label>
       <p class="edit-hint" id="edit-hint">拖动橙色点微调树冠外廓；红色球为裸枝区。</p>
+    </div>
+
+    <div id="edit-vine-pane" class="st-pane" hidden>
+      <div class="st-node-hud">
+        <div class="st-hud-head">
+          <span>🌿 3D 藤蔓路径</span>
+          <b id="st-vine-strand-badge">藤蔓 1/1</b>
+        </div>
+        <div class="st-hud-grid">
+          <span>当前枝:</span><output id="st-vine-strand-info">—</output>
+          <span>选中点:</span><output id="st-vine-pt-info">—</output>
+        </div>
+      </div>
+
+      <div class="st-btn-row" role="group" aria-label="藤蔓路径控制点工具">
+        <button type="button" data-vine-tool="select" aria-pressed="true" title="选点并拖拽（自动吸附宿主表面，离面沿相机平面悬空）">✥ 选点/拖拽</button>
+        <button type="button" data-vine-tool="add" aria-pressed="false" title="点击宿主表面或视口插入新控制点（也可按住 Shift 点击）">＋ 添加控制点</button>
+        <button type="button" data-vine-tool="delete" title="删除当前选中控制点（至少保留 2 点，快捷键 Delete）">✕ 删除控制点</button>
+      </div>
+
+      <label class="s-field" title="点击添加控制点时插入位置方式">
+        <span>加点方式</span>
+        <select id="st-vine-insert-mode">
+          <option value="nearest">智能插在最近线段</option>
+          <option value="append">追加到末端</option>
+        </select>
+        <i></i>
+      </label>
+
+      <div class="st-btn-row">
+        <button type="button" id="st-vine-prev" title="切换上一条藤蔓">◀</button>
+        <button type="button" id="st-vine-next" title="切换下一条藤蔓">▶</button>
+        <button type="button" id="st-vine-add-strand" title="新增一条攀爬藤蔓枝">＋ 新藤蔓</button>
+        <button type="button" id="st-vine-del-strand" title="删除当前整条藤蔓枝">删此藤</button>
+      </div>
+
+      <div class="st-btn-row">
+        <button type="button" id="st-vine-undo" title="撤销上一步路径编辑 (Ctrl+Z)" disabled>↩ 撤销</button>
+        <button type="button" id="st-vine-redo" title="重做路径编辑 (Ctrl+Y)" disabled>↪ 重做</button>
+        <button type="button" id="st-vine-reset" title="清除手绘控制点，还原自动缠绕路径">↺ 重置自动</button>
+      </div>
+      <p class="edit-hint">拖动黄/绿球体控制点可贴附宿主表面攀爬或悬空跨接，Delete 删点，Ctrl+Z/Y 撤销重做。</p>
     </div>
 
     <div id="edit-leaves-pane" class="st-pane" hidden>
@@ -185,9 +228,25 @@ export function bindEditToolsUi(opts: EditToolsOptions) {
   const group = byId('edit-group')
   const nodesPane = byId('edit-nodes-pane')
   const crownPane = byId('edit-crown-pane')
+  const vinePane = byId('edit-vine-pane')
   const leavesPane = byId('edit-leaves-pane')
   const normalsPane = byId('edit-normals-pane')
   const tabBtns = [...document.querySelectorAll<HTMLButtonElement>('[data-edit-sub]')]
+
+  const vineStrandBadge = byId('st-vine-strand-badge')
+  const vineStrandInfo = byId('st-vine-strand-info')
+  const vinePtInfo = byId('st-vine-pt-info')
+  const vineSelectBtn = document.querySelector<HTMLButtonElement>('[data-vine-tool="select"]')!
+  const vineAddBtn = document.querySelector<HTMLButtonElement>('[data-vine-tool="add"]')!
+  const vineDelBtn = document.querySelector<HTMLButtonElement>('[data-vine-tool="delete"]')!
+  const vineInsertSelect = byId<HTMLSelectElement>('st-vine-insert-mode')
+  const vinePrevBtn = byId<HTMLButtonElement>('st-vine-prev')
+  const vineNextBtn = byId<HTMLButtonElement>('st-vine-next')
+  const vineAddStrandBtn = byId<HTMLButtonElement>('st-vine-add-strand')
+  const vineDelStrandBtn = byId<HTMLButtonElement>('st-vine-del-strand')
+  const vineUndoBtn = byId<HTMLButtonElement>('st-vine-undo')
+  const vineRedoBtn = byId<HTMLButtonElement>('st-vine-redo')
+  const vineResetBtn = byId<HTMLButtonElement>('st-vine-reset')
 
   const leafCountEl = byId('st-leaf-count')
   const leafToolLabelEl = byId('st-leaf-tool-label')
@@ -290,19 +349,49 @@ export function bindEditToolsUi(opts: EditToolsOptions) {
     const ed = opts.editor
     const sub: EditSubMode = ed?.subMode ?? 'nodes'
     const spec = opts.getSpec()
-    const ground = spec ? (spec.kind === 'grass' || spec.kind === 'fern' || spec.kind === 'flowerbed' || spec.kind === 'bamboo' || spec.kind === 'lotus' || spec.kind === 'botanical') : false
+    const isVine = spec?.kind === 'vine'
+    const ground = spec ? (spec.kind === 'grass' || spec.kind === 'fern' || spec.kind === 'flowerbed' || spec.kind === 'bamboo' || spec.kind === 'lotus' || spec.kind === 'botanical' || spec.kind === 'underwater' || spec.kind === 'vine') : false
     for (const btn of tabBtns) {
-      const isNodes = btn.dataset.editSub === 'nodes'
-      btn.disabled = isNodes && ground
-      btn.setAttribute('aria-pressed', String(btn.dataset.editSub === sub))
+      const k = btn.dataset.editSub
+      if (isVine) {
+        btn.hidden = k === 'nodes' || k === 'crown'
+      } else {
+        btn.hidden = k === 'vine-path'
+      }
+      btn.disabled = k === 'nodes' && ground
+      btn.setAttribute('aria-pressed', String(k === sub))
     }
     nodesPane.hidden = sub !== 'nodes'
     crownPane.hidden = sub !== 'crown'
+    vinePane.hidden = sub !== 'vine-path'
     leavesPane.hidden = sub !== 'leaves'
     normalsPane.hidden = sub !== 'normals'
     undoBtn.disabled = !ed?.canUndo()
     leafUndoBtn.disabled = !ed?.canUndo()
     normUndoBtn.disabled = !ed?.canUndo()
+    vineUndoBtn.disabled = !ed?.canUndo()
+    vineRedoBtn.disabled = !ed?.canRedo()
+    const vInfo = ed?.getSelectedVineInfo()
+    if (vInfo) {
+      vineStrandBadge.textContent = `藤蔓 ${vInfo.strandIndex + 1}/${vInfo.strandCount}`
+      vineStrandInfo.textContent = `#${vInfo.strandId} (${vInfo.pointCount} 点)${vInfo.hasExplicitPaths ? ' · 已手调' : ' · 自动'}`
+      vinePtInfo.textContent = vInfo.point
+        ? `#${vInfo.pointIdx + 1} (${vInfo.point[0].toFixed(2)}, ${vInfo.point[1].toFixed(2)}, ${vInfo.point[2].toFixed(2)})`
+        : `#${vInfo.pointIdx + 1}`
+      vineDelBtn.disabled = vInfo.pointCount <= 2
+      vineDelStrandBtn.disabled = vInfo.strandCount <= 1
+      vineResetBtn.disabled = !vInfo.hasExplicitPaths
+    } else {
+      vineStrandBadge.textContent = '藤蔓 0/0'
+      vineStrandInfo.textContent = '—'
+      vinePtInfo.textContent = '—'
+      vineDelBtn.disabled = true
+      vineDelStrandBtn.disabled = true
+      vineResetBtn.disabled = true
+    }
+    vineSelectBtn.setAttribute('aria-pressed', String((ed?.vineTool ?? 'select') === 'select'))
+    vineAddBtn.setAttribute('aria-pressed', String(ed?.vineTool === 'add'))
+    if (ed) vineInsertSelect.value = ed.vineInsertMode
     resetAllBtn.disabled = !(spec?.branchEdits?.length)
     const le = spec?.leafEdits
     const isBroadleaf = !spec || spec.kind === 'broadleaf'
@@ -673,6 +762,37 @@ export function bindEditToolsUi(opts: EditToolsOptions) {
   }
   normRgbCb.onchange = () => opts.editor?.setNormalDebugColor(normRgbCb.checked)
   normVecCb.onchange = () => opts.editor?.setShowNormalVectors(normVecCb.checked)
+
+  // Vine Path Editor controls
+  vineSelectBtn.onclick = () => { opts.editor?.setVineTool('select' as VinePathTool); syncModeTabs() }
+  vineAddBtn.onclick = () => { opts.editor?.setVineTool('add' as VinePathTool); syncModeTabs() }
+  vineDelBtn.onclick = () => {
+    const res = opts.editor?.removeSelectedVinePoint()
+    if (res && !res.deleted && res.reason) opts.onMessage?.(res.reason)
+    syncModeTabs()
+  }
+  vineInsertSelect.onchange = () => opts.editor?.setVineInsertMode(vineInsertSelect.value as 'nearest' | 'append')
+  vinePrevBtn.onclick = () => { opts.editor?.cycleVineStrand(-1); syncModeTabs() }
+  vineNextBtn.onclick = () => { opts.editor?.cycleVineStrand(1); syncModeTabs() }
+  vineAddStrandBtn.onclick = () => { opts.editor?.addNewVineStrand(); syncModeTabs() }
+  vineDelStrandBtn.onclick = () => {
+    const res = opts.editor?.removeSelectedVineStrand()
+    if (res && !res.deleted && res.reason) opts.onMessage?.(res.reason)
+    syncModeTabs()
+  }
+  vineUndoBtn.onclick = () => {
+    if (opts.editor?.undo()) opts.onMessage?.('已撤销藤蔓路径编辑')
+    syncModeTabs()
+  }
+  vineRedoBtn.onclick = () => {
+    if (opts.editor?.redo()) opts.onMessage?.('已重做藤蔓路径编辑')
+    syncModeTabs()
+  }
+  vineResetBtn.onclick = () => {
+    opts.editor?.resetVinePaths()
+    opts.onMessage?.('已还原自动生成藤蔓路径')
+    syncModeTabs()
+  }
 
   return {
     setEnabled,

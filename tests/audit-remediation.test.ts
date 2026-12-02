@@ -34,6 +34,7 @@ import { buildTree, type TreeTextures } from '../src/tree/assemble'
 import { CrownEnvelope } from '../src/tree/envelope'
 import { applyCustomLeafNormals, defaultLeafNormalEdit } from '../src/tree/leaf-normals'
 import { parseTreeSpec, presetIds, presetSpec, type TreeSpec } from '../src/tree/spec'
+import { parseHostGlbArrayBuffer } from '../src/tree/vine-host-import'
 import { Viewer } from '../src/viewport'
 import { userPresetsPlugin } from '../scripts/presets-plugin.mjs'
 
@@ -525,6 +526,211 @@ describe('Independent Audit Remediation Regressions (P0 + P1 + Round-2 Contracts
       // Verify both studio/main.ts and ai/main.ts guard main keydown handler with ev.defaultPrevented
       expect(readFileSync(join(process.cwd(), 'src/studio/main.ts'), 'utf8')).toContain('if (ev.defaultPrevented) return')
       expect(readFileSync(join(process.cwd(), 'src/ai/main.ts'), 'utf8')).toContain('if (ev.defaultPrevented) return')
+    } finally {
+      ;(globalThis as unknown as { window: unknown; document: unknown }).window = prevWindow
+      ;(globalThis as unknown as { window: unknown; document: unknown }).document = prevDocument
+    }
+  })
+
+  it('Round-3: CrownEditor.removePartUndo & undo/redo focusPart guard prevent deleted-part snapshots from mutating siblings or blocking scene undo', () => {
+    type Listener = (ev: Record<string, unknown>) => void
+    const listeners = new Map<string, Listener[]>()
+    const fakeWindow = {
+      addEventListener: (type: string, fn: Listener) => {
+        const list = listeners.get(type) ?? []
+        list.push(fn)
+        listeners.set(type, list)
+      },
+      removeEventListener: (type: string, fn: Listener) => {
+        const list = listeners.get(type)
+        if (!list) return
+        const idx = list.indexOf(fn)
+        if (idx >= 0) list.splice(idx, 1)
+      },
+      dispatchKey: (ev: Record<string, unknown>) => {
+        for (const fn of [...(listeners.get('keydown') ?? [])]) {
+          if (ev.immediateStopped) break
+          fn(ev)
+        }
+      },
+    }
+    const makeKeyEvent = (key: string, opts: { ctrlKey?: boolean } = {}) => {
+      const ev: Record<string, unknown> = {
+        key,
+        ctrlKey: Boolean(opts.ctrlKey),
+        metaKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        immediateStopped: false,
+        target: null,
+        preventDefault() { ev.defaultPrevented = true },
+        stopImmediatePropagation() { ev.immediateStopped = true },
+      }
+      return ev
+    }
+    const makeFakeEl = () => {
+      const classes = new Set<string>()
+      const attrs = new Map<string, string>()
+      return {
+        hidden: false,
+        style: {} as Record<string, string>,
+        classList: {
+          add: (...xs: string[]) => xs.forEach(x => classes.add(x)),
+          remove: (...xs: string[]) => xs.forEach(x => classes.delete(x)),
+          toggle: (x: string, f?: boolean) => { if (f === undefined ? !classes.has(x) : f) classes.add(x); else classes.delete(x) },
+          contains: (x: string) => classes.has(x),
+        },
+        setAttribute: (k: string, v: string) => { attrs.set(k, v) },
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        append: () => {},
+        remove: () => {},
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 }),
+        parentElement: null as unknown,
+      }
+    }
+
+    const prevWindow = globalThis.window
+    const prevDocument = globalThis.document
+    const stageEl = makeFakeEl()
+    const canvasEl = makeFakeEl()
+    canvasEl.parentElement = stageEl
+    ;(globalThis as unknown as { window: unknown; document: unknown }).window = fakeWindow
+    ;(globalThis as unknown as { window: unknown; document: unknown }).document = {
+      createElement: () => makeFakeEl(),
+      createElementNS: () => makeFakeEl(),
+    }
+
+    try {
+      interface Part { id: string; spec: TreeSpec }
+      let parts: Part[] = [
+        { id: 'p1', spec: presetSpec('broadleaf-round', 11) },
+        { id: 'p2', spec: presetSpec('broadleaf-round', 22) },
+      ]
+      let selectedId: string | undefined = 'p2'
+      const activePart = () => parts.find(p => p.id === selectedId) ?? parts[0]
+      let seq = 0
+      const nextHistorySeq = () => ++seq
+      const sceneHistory = new SnapshotHistory<Part[]>({ maxDepth: 10, nextSeq: nextHistorySeq })
+
+      const viewerStub = {
+        scene: new Scene(),
+        camera: new PerspectiveCamera(45, 800 / 600, 0.1, 100),
+        host: canvasEl,
+        renderer: { domElement: canvasEl },
+        controls: { enabled: true },
+        addRenderListener: () => () => {},
+      } as unknown as Viewer
+
+      let stateChanges = 0
+      const editor: CrownEditor = new CrownEditor(viewerStub, {
+        spec: () => activePart().spec,
+        axis: () => new Vector3(0, 1, 0),
+        partId: () => activePart()?.id,
+        focusPart: id => {
+          if (!parts.some(p => p.id === id)) return
+          selectedId = id
+        },
+        setHandles: handles => { activePart().spec = { ...activePart().spec, handles } },
+        setBranchEdits: edits => {
+          const p = activePart()
+          const next = { ...p.spec }
+          if (edits.length) next.branchEdits = edits
+          else delete next.branchEdits
+          p.spec = next
+        },
+        selected: () => {},
+        onStateChange: () => { stateChanges++ },
+        nextHistorySeq,
+        shouldHandleUndoShortcut: () => !sceneHistory.canUndo || editor.topUndoSeq >= sceneHistory.topUndoSeq,
+        shouldHandleRedoShortcut: () => !sceneHistory.canRedo || (editor.topRedoSeq >= 0 && editor.topRedoSeq <= sceneHistory.topRedoSeq),
+      })
+
+      fakeWindow.addEventListener('keydown', ev => {
+        if (ev.defaultPrevented) return
+        const key = String(ev.key ?? '').toLowerCase()
+        if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && key === 'z') {
+          if (editor.enabled && editor.canUndo() && (!sceneHistory.canUndo || editor.topUndoSeq >= sceneHistory.topUndoSeq)) return
+          const prev = sceneHistory.undo(parts)
+          if (prev) {
+            ;(ev.preventDefault as () => void)()
+            parts = prev
+            selectedId = parts.some(p => p.id === selectedId) ? selectedId : parts[0]?.id
+          }
+        }
+      })
+
+      editor.setEnabled(true)
+      editor.setSubMode('nodes')
+
+      // 1. Edit p2, then edit p1
+      selectedId = 'p2'
+      editor.selectBranch(1)
+      editor.updateSelectedBranch({ bare: true }, true, true)
+      expect(parts[1].spec.branchEdits).toEqual([{ id: 1, bare: true }])
+
+      selectedId = 'p1'
+      editor.selectBranch(1)
+      editor.updateSelectedBranch({ bare: true }, true, true)
+      expect(parts[0].spec.branchEdits).toEqual([{ id: 1, bare: true }])
+
+      // 2. Delete p1 WITHOUT calling removePartUndo first -> verify CrownEditor.undo() discards orphan safely!
+      //    (Simulates direct CrownEditor.undo() call when a part is missing)
+      const savedP1 = parts[0]
+      parts = parts.filter(p => p.id !== 'p1')
+      selectedId = 'p2'
+      expect(editor.undo()).toBe(true) // discards p1 orphan and undoes p2's edit cleanly!
+      expect(selectedId).toBe('p2')
+      expect(parts[0].spec.branchEdits).toBeUndefined()
+
+      // Restore p1 & re-record p2 + p1 edits to test removePartUndo + Ctrl+Z sceneHistory coordination
+      parts = [{ ...savedP1, spec: presetSpec('broadleaf-round', 11) }, parts[0]]
+      selectedId = 'p2'
+      editor.clearUndo()
+      sceneHistory.clear()
+      editor.selectBranch(1)
+      editor.updateSelectedBranch({ bare: true }, true, true)
+      selectedId = 'p1'
+      editor.selectBranch(1)
+      editor.updateSelectedBranch({ bare: true }, true, true)
+
+      // Delete p1 via sceneHistory + removePartUndo('p1')
+      sceneHistory.push(parts)
+      parts = parts.filter(p => p.id !== 'p1')
+      selectedId = 'p2'
+      const scBefore = stateChanges
+      editor.removePartUndo('p1')
+      expect(stateChanges).toBeGreaterThan(scBefore)
+      expect(editor.canUndo()).toBe(true) // p2 keeps its own undo history
+
+      // Ctrl+Z right after deleting p1 restores p1 cleanly via sceneHistory & keeps p2 intact
+      const evUndoDelete = makeKeyEvent('z', { ctrlKey: true })
+      fakeWindow.dispatchKey(evUndoDelete)
+      expect(evUndoDelete.defaultPrevented).toBe(true)
+      expect(parts).toHaveLength(2)
+      expect(selectedId).toBe('p2')
+      expect(parts.find(p => p.id === 'p2')?.spec.branchEdits).toEqual([{ id: 1, bare: true }])
+
+      // 2nd Ctrl+Z undoes surviving sibling p2's own branch edit
+      const evUndoP2 = makeKeyEvent('z', { ctrlKey: true })
+      fakeWindow.dispatchKey(evUndoP2)
+      expect(evUndoP2.defaultPrevented).toBe(true)
+      expect(parts.find(p => p.id === 'p2')?.spec.branchEdits).toBeUndefined()
+
+      // Orphan-only redo/undo returns false cleanly without touching sibling part
+      editor.clearUndo()
+      selectedId = 'p1'
+      editor.selectBranch(1)
+      editor.updateSelectedBranch({ bare: true }, true, true)
+      parts = parts.filter(p => p.id !== 'p1')
+      selectedId = 'p2'
+      expect(editor.undo()).toBe(false)
+      expect(selectedId).toBe('p2')
+      expect(editor.redo()).toBe(false)
+      expect(selectedId).toBe('p2')
+
+      editor.dispose()
     } finally {
       ;(globalThis as unknown as { window: unknown; document: unknown }).window = prevWindow
       ;(globalThis as unknown as { window: unknown; document: unknown }).document = prevDocument
@@ -1314,5 +1520,65 @@ describe('Independent Audit Remediation Regressions (P0 + P1 + Round-2 Contracts
     expect(Number.isFinite(surf.x) && Number.isFinite(surf.y) && Number.isFinite(surf.z)).toBe(true)
     expect(Number.isFinite(rho)).toBe(true)
     expect(Number.isFinite(def.x) && Number.isFinite(def.y) && Number.isFinite(def.z)).toBe(true)
+  })
+
+  it('preserves userData.noReceiveShadow across applyLiveParam(shading.softSelfShadow) and prevents <3-vertex outlier sub-meshes from skewing GLB scaleApplied', async () => {
+    const tex = dummyTextures()
+    const spec = presetSpec('broadleaf-round', 1201)
+    const built = buildTree(spec, tex)
+    try {
+      let taggedMesh: Mesh | undefined
+      built.group.traverse(o => {
+        if (!taggedMesh && o instanceof Mesh && o.userData.role === 'foliage') taggedMesh = o
+      })
+      expect(taggedMesh).toBeDefined()
+      taggedMesh!.userData.noReceiveShadow = true
+      built.applyLiveParam?.('shading.softSelfShadow', { ...spec, shading: { ...spec.shading, softSelfShadow: false } })
+      expect(taggedMesh!.receiveShadow).toBe(false)
+      built.applyLiveParam?.('shading.softSelfShadow', { ...spec, shading: { ...spec.shading, softSelfShadow: true } })
+      expect(taggedMesh!.receiveShadow).toBe(false)
+    } finally {
+      built.dispose()
+    }
+
+    // Build an embedded glTF with a 1x2x1 valid triangle plus an outlier <3-valid-vertex sub-mesh at y=1000
+    const floats = new Float32Array([
+      // Mesh 0 (valid triangle height = 2.0)
+      -0.5, 0, 0,
+       0.5, 0, 0,
+       0.0, 2, 0,
+      // Mesh 1 (2 finite extreme points + 1 NaN -> validPts=2 < 3 -> must be discarded without poisoning scaleApplied)
+      0, 1000, 0,
+      1, 1000, 0,
+      Number.NaN, Number.NaN, Number.NaN,
+    ])
+    const bytes = new Uint8Array(floats.buffer)
+    let bin = ''
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+    const gltfJson = JSON.stringify({
+      asset: { version: '2.0' },
+      scene: 0,
+      scenes: [{ nodes: [0, 1] }],
+      nodes: [{ mesh: 0, name: 'ValidTri' }, { mesh: 1, name: 'OutlierDegenerate' }],
+      meshes: [
+        { primitives: [{ attributes: { POSITION: 0 } }] },
+        { primitives: [{ attributes: { POSITION: 1 } }] },
+      ],
+      buffers: [{ uri: `data:application/octet-stream;base64,${btoa(bin)}`, byteLength: bytes.byteLength }],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: 36 },
+        { buffer: 0, byteOffset: 36, byteLength: 36 },
+      ],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [-0.5, 0, 0], max: [0.5, 2, 0] },
+        { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1000, 0] },
+      ],
+    })
+    const buf = new TextEncoder().encode(gltfJson).buffer
+    const parsed = await parseHostGlbArrayBuffer(buf, 'outlier-check.gltf', { targetHeight: 4.0 })
+    expect(parsed.meshCount).toBe(1)
+    expect(parsed.scaleApplied).toBeCloseTo(2.0, 2)
+    expect(parsed.bounds.max.y).toBeCloseTo(4.0, 2)
+    parsed.group.traverse(o => { if (o instanceof Mesh) o.geometry.dispose() })
   })
 })

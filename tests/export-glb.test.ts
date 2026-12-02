@@ -796,4 +796,69 @@ describe('GLB export cleanup & quantization (P1-2)', () => {
     const env = new CrownEnvelope({ ...safe, crown: { ...safe.crown, depth: 0, topBias: 0, coneShape: 0 } })
     expect(Number.isFinite(env.rhoBase(new Vector3(0.3, 1.2, 0.3)))).toBe(true)
   })
+
+  it('drops empty geometries from merged GLB materials and preserves GLB host custom material names & rock-named meshes under excludeDecorations', async () => {
+    const prevFileReader = (globalThis as Record<string, unknown>).FileReader
+    if (!prevFileReader) {
+      ;(globalThis as Record<string, unknown>).FileReader = class NodeFileReader {
+        result: ArrayBuffer | null = null
+        onloadend: (() => void) | null = null
+        readAsArrayBuffer(blob: Blob) {
+          blob.arrayBuffer().then(ab => { this.result = ab; this.onloadend?.() })
+        }
+      }
+    }
+    try {
+      // 1. Valid + empty geometry merge must not keep an unused material slot
+      const mixRoot = new Group()
+      const validGeo = new BufferGeometry()
+      validGeo.setAttribute('position', new BufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), 3))
+      validGeo.setAttribute('normal', new BufferAttribute(new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), 3))
+      validGeo.setIndex([0, 1, 2])
+      const validMat = new MeshStandardMaterial({ name: 'Mat_Valid' })
+      const emptyGeo = new BufferGeometry()
+      emptyGeo.setAttribute('position', new BufferAttribute(new Float32Array(0), 3))
+      const emptyMat = new MeshStandardMaterial({ name: 'Mat_Empty' })
+      const mValid = new Mesh(validGeo, validMat)
+      const mEmpty = new Mesh(emptyGeo, emptyMat)
+      mixRoot.add(mValid, mEmpty)
+
+      const mixInspect = inspectGlbExport(mixRoot, { mode: 'merged' })
+      expect(mixInspect.materials).toEqual(['Mat_Valid'])
+      const mixPrepared = prepareGlbScene(mixRoot, { mode: 'merged' })
+      const mixMeshes: Mesh[] = []
+      mixPrepared.traverse(o => { if (o instanceof Mesh) mixMeshes.push(o) })
+      expect(mixMeshes).toHaveLength(1)
+      const mixMats = Array.isArray(mixMeshes[0].material) ? mixMeshes[0].material : [mixMeshes[0].material]
+      expect(mixMats.map(m => m.name)).toEqual(['Mat_Valid'])
+      expect(mixMeshes[0].geometry.groups).toHaveLength(1)
+
+      // 2. GLB host with isGlbHost on root + rock-named child mesh preserves mesh & custom material name under excludeDecorations
+      const glbHostRoot = new Group()
+      glbHostRoot.userData.isGlbHost = true
+      const statueMat = new MeshStandardMaterial({ name: 'HeroStatueMat' })
+      const statueMesh = new Mesh(validGeo.clone(), statueMat)
+      statueMesh.name = 'MossyRockPedestal'
+      statueMesh.userData.isGlbHost = true
+      glbHostRoot.add(statueMesh)
+
+      const hostInspect = inspectGlbExport(glbHostRoot, { mode: 'merged', excludeDecorations: true })
+      expect(hostInspect.excludedDecorations).toBe(0)
+      expect(hostInspect.materials).toEqual(['HeroStatueMat'])
+
+      // Even if child lacked isGlbHost and only root had isGlbHost, excludeDecorations must not strip the child mesh
+      delete statueMesh.userData.isGlbHost
+      const rootOnlyInspect = inspectGlbExport(glbHostRoot, { mode: 'merged', excludeDecorations: true })
+      expect(rootOnlyInspect.excludedDecorations).toBe(0)
+      expect(rootOnlyInspect.meshCount).toBe(1)
+
+      validGeo.dispose()
+      validMat.dispose()
+      emptyGeo.dispose()
+      emptyMat.dispose()
+      statueMat.dispose()
+    } finally {
+      if (!prevFileReader) delete (globalThis as Record<string, unknown>).FileReader
+    }
+  })
 })

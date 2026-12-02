@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -238,7 +239,7 @@ describe('Electron Dual-Mode Server & MCP Protocol', () => {
   })
 
   it('enforces exact MCP lighting & scene_set_reference enums and Viewer.setLighting unknown fallback', () => {
-    const expectedLighting = ['neutral', 'ghibli', 'sakura', 'forest', 'celestial']
+    const expectedLighting = ['neutral', 'ghibli', 'sakura', 'forest', 'celestial', 'underwater']
     const treeLightingTool = MCP_TOOLS.find(t => t.name === 'tree_set_camera_lighting')
     const rockTool = MCP_TOOLS.find(t => t.name === 'rock_control')
     const refTool = MCP_TOOLS.find(t => t.name === 'scene_set_reference')
@@ -454,6 +455,184 @@ describe('Electron Dual-Mode Server & MCP Protocol', () => {
       const mcpServerSrc = fs.readFileSync(path.resolve('mcp', 'server.mjs'), 'utf8')
       expect(devRunnerSrc).not.toMatch(/shell:\s*(true|process\.platform)/)
       expect(mcpServerSrc).not.toMatch(/shell:\s*(true|process\.platform)/)
+
+      // M4b vine & showcase MCP tool schema + bridge dispatch parity
+      const treeLoadTool = MCP_TOOLS.find(t => t.name === 'tree_load_preset')
+      const treeSetTool = MCP_TOOLS.find(t => t.name === 'tree_set_params')
+      const sceneLoadTool = MCP_TOOLS.find(t => t.name === 'scene_load_case')
+      const sceneAddTool = MCP_TOOLS.find(t => t.name === 'scene_add_item')
+      const sceneInspectTool = MCP_TOOLS.find(t => t.name === 'scene_inspect')
+      expect(treeLoadTool.description).toContain('vine-lush-ivy')
+      expect(treeSetTool.description).toContain('vine.leafSparsity')
+      expect(sceneLoadTool.description).toContain('vine-tree')
+      expect(sceneLoadTool.description).toContain('vine-rock')
+      expect(sceneLoadTool.description).toContain('vine-wall')
+      expect(sceneAddTool.inputSchema.properties.presetId.description).toContain('wall-host')
+      expect(sceneAddTool.inputSchema.properties.hostItemId).toBeDefined()
+      expect(sceneInspectTool.description).toContain('hostItemId')
+
+      const loadCaseSpy = vi.fn(async () => {})
+      const addPresetSpy = vi.fn(async () => 'item_vine_1')
+      const setItemHostSpy = vi.fn(async () => true)
+      const loadTreePresetSpy = vi.fn(async () => {})
+      const vineBridge = vi.fn(async (action, params) => {
+        if (action === 'status') return { ok: true, workbench: 'broadleaf' }
+        if (action === 'eval') {
+          const mockWin = {
+            __studio: {
+              loadPreset: loadTreePresetSpy,
+              spec: { name: 'Lush Ivy', kind: 'vine', seed: 4101 },
+              stats: { triangles: 640 },
+            },
+            __sceneStudio: {
+              loadCase: loadCaseSpy,
+              addPreset: addPresetSpy,
+              setItemHost: setItemHostSpy,
+              stats: () => ({ itemCount: 2, triangles: 980 }),
+              scene: {
+                name: 'Vine Wall',
+                backdrop: 'meadow',
+                wind: false,
+                ground: {},
+                items: [
+                  { id: 'host-wall-1', name: 'Wall', kind: 'wall-host', category: 'scene', position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1], visible: true },
+                  { id: 'item_vine_1', name: 'Vine', kind: 'tree', category: 'vine', hostItemId: 'host-wall-1', position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1], visible: true },
+                ],
+              },
+              rvt: { get: () => ({ mode: 'off' }) },
+              getReference: () => null,
+            },
+          }
+          const fn = new Function('window', `return (${params.code});`)
+          return await fn(mockWin)
+        }
+        return { ok: true }
+      })
+
+      await executeMcpTool('tree_load_preset', { presetId: 'vine-lush-ivy', seed: 4101 }, vineBridge)
+      expect(loadTreePresetSpy).toHaveBeenCalledWith('vine-lush-ivy', 4101)
+
+      await executeMcpTool('scene_load_case', { caseId: 'vine-wall' }, vineBridge)
+      expect(loadCaseSpy).toHaveBeenCalledWith('vine-wall')
+
+      await executeMcpTool('scene_add_item', {
+        presetId: 'vine-lush-ivy',
+        hostItemId: 'host-wall-1',
+      }, vineBridge)
+      expect(addPresetSpy).toHaveBeenCalledWith('vine-lush-ivy', undefined)
+      expect(setItemHostSpy).toHaveBeenCalledWith('item_vine_1', 'host-wall-1')
+
+      const inspected = await executeMcpTool('scene_inspect', {}, vineBridge)
+      expect(inspected.items.find(i => i.id === 'item_vine_1')?.hostItemId).toBe('host-wall-1')
+
+      // Negative validation checks in mcp/tools.mjs
+      for (const badSeed of ['abc', null, '', '   ', true, false, [], [1], 1.5]) {
+        await expect(executeMcpTool('tree_load_preset', { presetId: 'vine-lush-ivy', seed: badSeed }, vineBridge))
+          .rejects.toThrow(/Invalid seed/)
+      }
+      await expect(executeMcpTool('tree_set_params', { params: ['bad'] }, vineBridge))
+        .rejects.toThrow(/plain object/)
+
+      const statefulItems = [{ id: 'vine-1' }]
+      let selectedMockId = null
+      const badCaseBridge = vi.fn(async (action, params) => {
+        if (action === 'status') return { ok: true, workbench: 'scene' }
+        if (action === 'eval') {
+          const mockWin = {
+            __sceneStudio: {
+              loadCase: async () => false,
+              addPreset: async () => {
+                statefulItems.push({ id: 'item_vine_2' })
+                return 'item_vine_2'
+              },
+              setItemHost: async () => false,
+              select: vi.fn(id => { selectedMockId = id }),
+              deleteSelected: vi.fn(() => {
+                const i = statefulItems.findIndex(x => x.id === selectedMockId)
+                if (i >= 0) statefulItems.splice(i, 1)
+              }),
+              stats: () => ({ itemCount: statefulItems.length, triangles: 100 }),
+              scene: { items: statefulItems },
+            },
+          }
+          const fn = new Function('window', `return (${params.code});`)
+          return await fn(mockWin)
+        }
+        return { ok: true }
+      })
+      await expect(executeMcpTool('scene_load_case', { caseId: 'unknown-case' }, badCaseBridge))
+        .rejects.toThrow(/Unknown scene case ID/)
+      await expect(executeMcpTool('scene_add_item', { presetId: 'vine-lush-ivy', hostItemId: 'bad-host' }, badCaseBridge))
+        .rejects.toThrow(/hostItemId/)
+      expect(statefulItems).toEqual([{ id: 'vine-1' }])
+      await expect(executeMcpTool('scene_update_item', { id: 'nonexistent', delete: true }, badCaseBridge))
+        .rejects.toThrow(/Unknown scene item ID/)
+      await expect(executeMcpTool('scene_update_item', { id: 'vine-1', hostItemId: 'bad-host' }, badCaseBridge))
+        .rejects.toThrow(/hostItemId/)
+      await expect(executeMcpTool('scene_update_item', { id: 'vine-1', position: [1, 2] }, badCaseBridge))
+        .rejects.toThrow(/Invalid position/)
+      await expect(executeMcpTool('scene_update_item', { id: 'vine-1', position: [Number.NaN, 0, 0] }, badCaseBridge))
+        .rejects.toThrow(/Invalid position/)
+      await expect(executeMcpTool('scene_add_item', { presetId: 'vine-lush-ivy', rotation: [0, 1] }, badCaseBridge))
+        .rejects.toThrow(/Invalid rotation/)
+      await expect(executeMcpTool('scene_update_item', { id: 'vine-1', scale: [1, Number.POSITIVE_INFINITY, 1] }, badCaseBridge))
+        .rejects.toThrow(/Invalid scale/)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('guards Chromium unsafe ports (4190, 6000), invalid/NaN preferredPort, and throws after 10 unsafe ephemeral retries', async () => {
+    const tmp = makeTempDir()
+    try {
+      for (const badPort of [4190, 6000, Number.NaN, -1, 70000]) {
+        const srv = await startAppServer({
+          distDir: tmp,
+          dataDir: tmp,
+          preferredPort: badPort,
+          appVersion: '1.0.0-test',
+          onBridgeCommand: async () => ({ ok: true }),
+        })
+        try {
+          expect(srv.port).not.toBe(4190)
+          expect(srv.port).not.toBe(6000)
+          expect(srv.port).toBeGreaterThan(0)
+          expect(srv.port).toBeLessThanOrEqual(65535)
+        } finally {
+          await srv.close()
+        }
+      }
+
+      // Mock net.Server.prototype.listen/address/close so every ephemeral bind yields unsafe port 6000
+      let listenCalls = 0
+      const listenSpy = vi.spyOn(net.Server.prototype, 'listen').mockImplementation(function (..._args) {
+        listenCalls++
+        queueMicrotask(() => this.emit('listening'))
+        return this
+      })
+      const addrSpy = vi.spyOn(net.Server.prototype, 'address').mockImplementation(() => ({
+        address: '127.0.0.1',
+        family: 'IPv4',
+        port: 6000,
+      }))
+      const closeSpy = vi.spyOn(net.Server.prototype, 'close').mockImplementation(function (cb) {
+        if (typeof cb === 'function') queueMicrotask(() => cb())
+        return this
+      })
+      try {
+        await expect(startAppServer({
+          distDir: tmp,
+          dataDir: tmp,
+          preferredPort: 0,
+          appVersion: '1.0.0-test',
+          onBridgeCommand: async () => ({ ok: true }),
+        })).rejects.toThrow(/Chromium-safe/)
+        expect(listenCalls).toBe(10)
+      } finally {
+        listenSpy.mockRestore()
+        addrSpy.mockRestore()
+        closeSpy.mockRestore()
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }

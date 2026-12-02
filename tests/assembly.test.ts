@@ -1,28 +1,36 @@
 import { describe, expect, it } from 'vitest'
 import { Box3, Group, InstancedMesh, Material, Mesh, MeshStandardMaterial, Texture, Vector3 } from 'three'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+// @ts-expect-error ESM fixture builder without .d.ts
+import { buildFixtureMap } from '../scripts/e2e/generate_fixtures.mjs'
 import { buildMeadowBirchStructure } from '../src/assembly/birch-structure'
 import { buildAssemblyItem, buildAssemblyTreeAsset, type AssemblySharedTextures } from '../src/assembly/builder'
+import {
+  clearGlbHostMemoryCache, exportGlbHostBase64, importGlbHostBase64, registerMemoryGlbHost,
+} from '../src/assembly/glb-host-store'
 import { defaultGrassBrushOptions, MAX_GRASS_CLUSTERS, PaintedGrassLayer, syncGrassRvtUniforms } from '../src/assembly/grass-brush'
 import { buildAssemblyGround, groundPathStrengthAt } from '../src/assembly/ground'
 import { defaultTerrainBrushOptions } from '../src/assembly/terrain-brush'
 import {
-  buildBirchMeadowCase, builtInAssemblyCases, curatedAssemblyAssets,
+  buildBirchMeadowCase, buildVineRockCase, buildVineTreeCase, buildVineWallCase,
+  builtInAssemblyCases, curatedAssemblyAssets,
 } from '../src/assembly/showcases'
 import {
-  blankAssemblyScene, createRockC2Item, createRockItem, defaultGrassRvtSpec,
-  defaultPolyCRockSpec, detectImportedAssetJson, parseAssemblyReference,
-  parseAssemblyScene, parseGrassRvt, type GrassPaintCluster, type PolyCRockSpec,
+  blankAssemblyScene, createGlbHostItem, createRockC2Item, createRockItem, createWallHostItem,
+  defaultGrassRvtSpec, defaultPolyCRockSpec, defaultWallHostSpec, detectImportedAssetJson,
+  parseAssemblyReference, parseAssemblyScene, parseGrassRvt, type GrassPaintCluster, type PolyCRockSpec,
 } from '../src/assembly/spec'
 import { createAssemblySceneStore } from '../src/assembly/store'
 import {
   clearSceneEditSession, createSceneEditSession, loadSceneEditSession, saveSceneEditProgress,
 } from '../src/assembly/studio-bridge'
 import { foliageRvt } from '../src/broadleaf/leaf-material'
-import { inspectGlbExport, prepareGlbScene } from '../src/export-glb'
+import { exportGlb, inspectGlbExport, prepareGlbScene } from '../src/export-glb'
 import { rockPresetSpec } from '../src/rock/spec'
 import type { StorageLike } from '../src/studio/preset-store'
 import { createTextureRegistry } from '../src/studio/texture-slots'
 import { buildTree } from '../src/tree/assemble'
+import { buildHostMeshIndexFromObject } from '../src/tree/vine-host'
 import { defaultLeafNormalEdit, parseTreeSpec, presetSpec, type TreeSpec } from '../src/tree/spec'
 
 function dummySharedTextures(): AssemblySharedTextures {
@@ -46,8 +54,14 @@ function memoryStorage(): StorageLike {
 describe('Scene Assembly Studio — schema, showcases, ground, builder & store', () => {
   it('builds the user-saved reference diorama case 1 completely and round-trips through parseAssemblyScene', async () => {
     const shared = dummySharedTextures()
-    expect(builtInAssemblyCases).toHaveLength(1)
-    expect(builtInAssemblyCases[0].id).toBe('birch-meadow')
+    expect(builtInAssemblyCases).toHaveLength(5)
+    expect(builtInAssemblyCases.map(c => c.id)).toEqual([
+      'birch-meadow',
+      'underwater-reef',
+      'vine-tree',
+      'vine-rock',
+      'vine-wall',
+    ])
 
     const case1 = buildBirchMeadowCase()
     expect(case1.items).toHaveLength(12)
@@ -762,5 +776,358 @@ describe('Scene Assembly Studio — schema, showcases, ground, builder & store',
     for (const inst of builtItems) inst.dispose()
     ground.dispose()
     shared.registry.dispose()
+  })
+
+  it('round-trips glb-host, wall-host & hostItemId and strips glbBase64 from localStorage', async () => {
+    clearGlbHostMemoryCache()
+    const fixtures = buildFixtureMap() as Map<string, Uint8Array>
+    const cubeBytes = fixtures.get('valid-cube-embedded.gltf')!
+    const cubeBuf = cubeBytes.buffer.slice(cubeBytes.byteOffset, cubeBytes.byteOffset + cubeBytes.byteLength) as ArrayBuffer
+    const assetId = 'host-test-cube'
+    registerMemoryGlbHost(assetId, 'valid-cube-embedded.gltf', cubeBuf)
+    const glbB64 = await exportGlbHostBase64(assetId)
+    expect(glbB64).toBeTruthy()
+
+    const scene = blankAssemblyScene('GLB 宿主与藤蔓附着测试')
+    const wall = createWallHostItem(defaultWallHostSpec(), { name: '石墙宿主' })
+    const glbItem = createGlbHostItem({
+      version: 1,
+      name: 'Cube Host',
+      assetKey: assetId,
+      filename: 'valid-cube-embedded.gltf',
+      byteLength: cubeBuf.byteLength,
+      normalizeHeight: 2.2,
+      glbBase64: glbB64,
+    })
+    const vineSpec = presetSpec('vine-lush-ivy', 4102)
+    const vineItem = {
+      id: 'item_vine_attached',
+      kind: 'tree' as const,
+      category: 'vine' as const,
+      name: '攀附藤蔓',
+      visible: true,
+      locked: false,
+      position: [0, 0, 0] as [number, number, number],
+      rotation: [0, 0, 0] as [number, number, number],
+      scale: [1, 1, 1] as [number, number, number],
+      payload: vineSpec,
+      hostItemId: glbItem.id,
+    }
+    const danglingVine = {
+      ...vineItem,
+      id: 'item_vine_dangling',
+      hostItemId: 'missing-host-id',
+    }
+    const selfHostVine = {
+      ...vineItem,
+      id: 'item_vine_self',
+      hostItemId: 'item_vine_self',
+    }
+    scene.items.push(wall, glbItem, vineItem, danglingVine, selfHostVine)
+
+    const parsed = parseAssemblyScene(JSON.parse(JSON.stringify(scene)))
+    expect(parsed.items.find(i => i.id === wall.id)?.kind).toBe('wall-host')
+    expect(parsed.items.find(i => i.id === glbItem.id)?.kind).toBe('glb-host')
+    expect(parsed.items.find(i => i.id === vineItem.id)?.hostItemId).toBe(glbItem.id)
+    expect(parsed.items.find(i => i.id === 'item_vine_dangling')?.hostItemId).toBeUndefined()
+    expect(parsed.items.find(i => i.id === 'item_vine_self')?.hostItemId).toBeUndefined()
+
+    // Ensure localStorage persistence strips heavy glbBase64 while retaining assetKey
+    const storageMap = new Map<string, string>()
+    const storage: StorageLike = {
+      getItem: k => storageMap.get(k) ?? null,
+      setItem: (k, v) => { storageMap.set(k, v) },
+    }
+    const store = createAssemblySceneStore({ storage, apiUrl: null })
+    await store.ready()
+    await store.saveNew({
+      name: '带大宿主场景',
+      itemCount: parsed.items.length,
+      triangles: 100,
+      thumbnail: 'data:image/png;base64,iVBORw0KGgo=',
+      scene: parsed,
+    })
+    const rawStored = storageMap.get('vegetation-studio:assembly-scenes:v1') ?? ''
+    expect(rawStored).toContain(assetId)
+    expect(rawStored).not.toContain('glbBase64')
+
+    // Base64 hydration works for importGlbHostBase64
+    clearGlbHostMemoryCache()
+    const clearedB64 = await exportGlbHostBase64(assetId)
+    expect(clearedB64).toBeUndefined()
+    await importGlbHostBase64(assetId, 'valid-cube-embedded.gltf', btoa(String.fromCharCode(...cubeBytes)))
+    const hydratedB64 = await exportGlbHostBase64(assetId)
+    expect(hydratedB64).toBe(glbB64)
+    clearGlbHostMemoryCache()
+  })
+
+  it('builds & exports all 3 vine showcases (vine-tree, vine-rock, vine-wall) and preserves GLB host materials + exportIgnore hierarchy', async () => {
+    const shared = dummySharedTextures()
+    const png1x1 = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+      0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+      0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+      0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ])
+    const g = globalThis as Record<string, unknown>
+    const prevSelf = g.self
+    const prevCreateImageBitmap = g.createImageBitmap
+    const prevFileReader = g.FileReader
+    const prevOffscreen = g.OffscreenCanvas
+    const prevImageData = g.ImageData
+    if (!prevSelf) g.self = globalThis
+    if (!prevCreateImageBitmap) {
+      g.createImageBitmap = async (blob: Blob) => {
+        const ab = blob && typeof blob.arrayBuffer === 'function' ? await blob.arrayBuffer() : new ArrayBuffer(0)
+        return { width: 1, height: 1, byteLength: ab.byteLength, close() {} }
+      }
+    }
+    if (!prevFileReader) {
+      g.FileReader = class {
+        result: ArrayBuffer | string | null = null
+        onloadend: (() => void) | null = null
+        readAsArrayBuffer(blob: Blob) {
+          blob.arrayBuffer().then(ab => { this.result = ab; this.onloadend?.() })
+        }
+        readAsDataURL(blob: Blob) {
+          blob.arrayBuffer().then(ab => {
+            const bytes = new Uint8Array(ab)
+            let s = ''
+            for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i])
+            this.result = `data:${blob.type || 'application/octet-stream'};base64,${btoa(s)}`
+            this.onloadend?.()
+          })
+        }
+      }
+    }
+    if (!prevImageData) {
+      g.ImageData = class {
+        constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+      }
+    }
+    if (!prevOffscreen) {
+      g.OffscreenCanvas = class {
+        constructor(public width: number, public height: number) {}
+        getContext() {
+          return {
+            translate() {}, scale() {}, putImageData() {}, drawImage() {},
+            getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+          }
+        }
+        async convertToBlob() { return new Blob([png1x1], { type: 'image/png' }) }
+      }
+    }
+
+    try {
+      // 1. Verify exportIgnore ancestor walking + Mat_* / isGlbHost preservation under excludeDecorations
+      const testRoot = new Group()
+      const ignoredParent = new Group()
+      ignoredParent.userData = { exportIgnore: true }
+      const helperChild = new Mesh()
+      helperChild.name = 'HelperChild'
+      ignoredParent.add(helperChild)
+      const hostGroup = new Group()
+      hostGroup.userData = { isGlbHost: true, assemblyKind: 'glb-host', isHeroProp: true }
+      const hostMat = new MeshStandardMaterial({ name: 'Mat_Cube_Embedded', color: 0xcc6633 })
+      const hostMesh = new Mesh(undefined, hostMat)
+      hostMesh.userData = { isGlbHost: true }
+      hostGroup.add(hostMesh)
+      testRoot.add(ignoredParent, hostGroup)
+
+      const prepared = prepareGlbScene(testRoot, { mode: 'separate', excludeDecorations: true })
+      const names: string[] = []
+      const mats: string[] = []
+      prepared.traverse(o => {
+        if (o instanceof Mesh) {
+          names.push(o.name)
+          const ms = Array.isArray(o.material) ? o.material : [o.material]
+          for (const m of ms) if (m?.name) mats.push(m.name)
+        }
+      })
+      expect(names).not.toContain('HelperChild')
+      expect(mats).toContain('Mat_Cube_Embedded')
+
+      // 2. Build all 3 showcases in host-first order, export GLB, and reload via GLTFLoader
+      const showcaseBuilders = [
+        { id: 'vine-tree', scene: buildVineTreeCase(), expectMat: 'Mat_Tree_Bark' },
+        { id: 'vine-rock', scene: buildVineRockCase(), expectMat: 'Mat_RockC2' },
+        { id: 'vine-wall', scene: buildVineWallCase(), expectMat: 'Mat_Wall_Stone' },
+      ]
+
+      for (const entry of showcaseBuilders) {
+        const exportRoot = new Group()
+        const builtMap = new Map<string, Awaited<ReturnType<typeof buildAssemblyItem>>>()
+        const ordered = [
+          ...entry.scene.items.filter(i => !i.hostItemId),
+          ...entry.scene.items.filter(i => !!i.hostItemId),
+        ]
+        for (const item of ordered) {
+          const hostInst = item.hostItemId ? builtMap.get(item.hostItemId) : undefined
+          if (hostInst) hostInst.wrapper.updateMatrixWorld(true)
+          const inst = await buildAssemblyItem(
+            item,
+            shared,
+            hostInst
+              ? {
+                  hostObject: hostInst.content,
+                  hostIndex: buildHostMeshIndexFromObject(hostInst.content),
+                  hostTargetMatrix: hostInst.content.matrixWorld.clone(),
+                }
+              : undefined,
+          )
+          builtMap.set(item.id, inst)
+          exportRoot.add(inst.wrapper)
+        }
+
+        const glbInfo = inspectGlbExport(exportRoot, { mode: 'merged', excludeDecorations: true })
+        expect(glbInfo.materials).toContain('Mat_Vine_Stem')
+        expect(glbInfo.materials).toContain('Mat_Vine_Leaves')
+        expect(glbInfo.materials.some(m => m.startsWith(entry.expectMat))).toBe(true)
+
+        const blob = await exportGlb(exportRoot, { mode: 'merged', excludeDecorations: true })
+        const reloaded = await new GLTFLoader().parseAsync(await blob.arrayBuffer(), '')
+        let totalTris = 0
+        reloaded.scene.traverse(o => {
+          if (o instanceof Mesh) {
+            totalTris += o.geometry.index ? o.geometry.index.count / 3 : o.geometry.getAttribute('position').count / 3
+          }
+        })
+        expect(totalTris).toBeGreaterThan(200)
+
+        for (const inst of builtMap.values()) inst.dispose()
+      }
+    } finally {
+      if (!prevSelf) delete g.self
+      if (!prevCreateImageBitmap) delete g.createImageBitmap
+      if (!prevFileReader) delete g.FileReader
+      if (!prevImageData) delete g.ImageData
+      if (!prevOffscreen) delete g.OffscreenCanvas
+      shared.registry.dispose()
+    }
+  }, 20000)
+
+  it('rejects and rolls back in-memory scene state on QuotaExceededError in mode=local when IndexedDB is unavailable', async () => {
+    const quotaStorage: StorageLike = {
+      getItem: () => null,
+      setItem: () => {
+        throw new DOMException('QuotaExceededError', 'QuotaExceededError')
+      },
+    }
+    const store = createAssemblySceneStore({ storage: quotaStorage, apiUrl: null })
+    await store.ready()
+    await expect(store.saveNew({
+      name: '配额溢出场景',
+      itemCount: 0,
+      triangles: 0,
+      thumbnail: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/',
+      scene: blankAssemblyScene('配额溢出场景'),
+    })).rejects.toThrow(/存储空间已满/)
+    expect(store.list()).toHaveLength(0)
+  })
+
+  it('hydrates and merges IndexedDB assembly scenes (including glbBase64 and IDB-only entries) even when localStorage is non-empty', async () => {
+    const idbData = new Map<string, unknown>()
+    const prevIdb = (globalThis as { indexedDB?: unknown }).indexedDB
+    const fakeIdb = {
+      open: (_name: string, _ver?: number) => {
+        const req: Record<string, unknown> = {
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          result: {
+            objectStoreNames: { contains: () => true },
+            createObjectStore: () => ({}),
+            close: () => {},
+            transaction: () => ({
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore: () => ({
+                get: (k: string) => {
+                  const gReq: Record<string, unknown> = { onsuccess: null, onerror: null, result: idbData.get(k) }
+                  queueMicrotask(() => (gReq.onsuccess as (() => void) | null)?.())
+                  return gReq
+                },
+                put: (val: unknown, k: string) => {
+                  idbData.set(k, val)
+                },
+              }),
+            }),
+          },
+        }
+        queueMicrotask(() => {
+          ;(req.onupgradeneeded as (() => void) | null)?.()
+          ;(req.onsuccess as (() => void) | null)?.()
+        })
+        return req
+      },
+    }
+    Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: fakeIdb })
+
+    try {
+      const storage = memoryStorage()
+      const storageKey = 'vegetation-studio:assembly-scenes:v1'
+      const glbItemFull = createGlbHostItem({
+        version: 1,
+        name: '宿主石柱',
+        filename: 'pillar.glb',
+        assetKey: 'pillar-key',
+        byteLength: 16,
+        glbBase64: 'QUFBQQ==',
+      }, { id: 'glb-host-1' })
+      const glbItemSlim = createGlbHostItem({
+        version: 1,
+        name: '宿主石柱',
+        filename: 'pillar.glb',
+        assetKey: 'pillar-key',
+        byteLength: 16,
+      }, { id: 'glb-host-1' })
+
+      const scene1Full = {
+        id: 'scene-1',
+        name: '带GLB宿主场景',
+        description: '',
+        itemCount: 1,
+        triangles: 200,
+        thumbnail: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/',
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        scene: { ...blankAssemblyScene('带GLB宿主场景'), items: [glbItemFull] },
+      }
+      const scene1Slim = {
+        ...scene1Full,
+        thumbnail: '',
+        scene: { ...blankAssemblyScene('带GLB宿主场景'), items: [glbItemSlim] },
+      }
+      const scene2IdbOnly = {
+        id: 'scene-2-idb',
+        name: '仅存IDB场景',
+        description: '',
+        itemCount: 0,
+        triangles: 0,
+        thumbnail: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/',
+        createdAt: '2026-12-01T01:00:00.000Z',
+        updatedAt: '2026-12-01T01:00:00.000Z',
+        scene: blankAssemblyScene('仅存IDB场景'),
+      }
+
+      storage.setItem(storageKey, JSON.stringify({ schemaVersion: 1, items: [scene1Slim] }))
+      idbData.set(storageKey, [scene2IdbOnly, scene1Full])
+
+      const store = createAssemblySceneStore({ storage, storageKey, apiUrl: null })
+      await store.ready()
+
+      expect(store.list().map(x => x.id)).toEqual(['scene-2-idb', 'scene-1'])
+      const hydrated1 = store.get('scene-1')!
+      expect(hydrated1.thumbnail).toBe(scene1Full.thumbnail)
+      expect((hydrated1.scene.items[0].payload as { glbBase64?: string }).glbBase64).toBe('QUFBQQ==')
+    } finally {
+      if (prevIdb === undefined) {
+        delete (globalThis as { indexedDB?: unknown }).indexedDB
+      } else {
+        Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: prevIdb })
+      }
+    }
   })
 })

@@ -378,26 +378,32 @@ export function envelopeRadius(env: Envelope, point: Vector3) {
 }
 
 const scratch = new Vector3()
+const d2Scratch: number[] = []
 /** Outward normal of the crown (ellipsoid gradient) or soft clump field. */
 export function envelopeNormal(env: Envelope, point: Vector3, source: NormalSource, target = new Vector3()) {
   const { center: c, radii: r } = env
   target.set((point.x - c.x) / (r.x * r.x), (point.y - c.y) / (r.y * r.y), (point.z - c.z) / (r.z * r.z))
   if (target.lengthSq() < 1e-12) target.copy(UP)
   target.normalize()
-  if (source === 'crown' || env.clumps.length === 0) return target
+  const clumps = env.clumps
+  const clumpCount = clumps.length
+  if (source === 'crown' || clumpCount === 0) return target
   // Soft-min weighted sum of directions away from clump centers (gradient of a
   // Gaussian blob field), computed in log space to avoid underflow.
+  if (d2Scratch.length < clumpCount) d2Scratch.length = clumpCount
   let best = Infinity
-  const d2s = env.clumps.map(clump => {
+  for (let i = 0; i < clumpCount; i++) {
+    const clump = clumps[i]
     const d2 = point.distanceToSquared(clump.center) / (clump.sigma * clump.sigma)
     best = Math.min(best, d2)
-    return d2
-  })
+    d2Scratch[i] = d2
+  }
   const field = new Vector3()
-  env.clumps.forEach((clump, i) => {
-    const w = Math.exp(-(d2s[i] - best)) / (clump.sigma * clump.sigma)
+  for (let i = 0; i < clumpCount; i++) {
+    const clump = clumps[i]
+    const w = Math.exp(-(d2Scratch[i] - best)) / (clump.sigma * clump.sigma)
     field.addScaledVector(scratch.subVectors(point, clump.center), w)
-  })
+  }
   if (field.lengthSq() < 1e-12) return target
   field.normalize()
   // Never let concave saddle creases between neighboring clumps invert normals inward into darkness:
@@ -468,6 +474,10 @@ class LeafOccupancyGrid {
 
 const FORWARD = new Vector3(0, 0, 1)
 
+function clampAtlasDim(n: number): number {
+  return Math.max(1, Math.round(Number.isFinite(n) ? n : 1))
+}
+
 /** Unified clump-surface Fibonacci shell distribution for coherent painterly color-mass canopies.
  *  Preserves crisp negative-space breathing gaps between boughs while still responding to every
  *  twig, limb, clump, orientation, bare-zone, pruning, and LOD parameter! */
@@ -479,7 +489,7 @@ function distributeClumpMassLeaves(
 ): { cards: LeafCard[]; pruned: number; activeTwigIds: Set<number> } {
   const cards: LeafCard[] = []
   let pruned = 0
-  const cells = p.atlasCols * p.atlasRows
+  const cells = clampAtlasDim(p.atlasCols) * clampAtlasDim(p.atlasRows)
   const twigSpan = Math.max(0, p.twigEnd - p.twigStart)
   const leavesOnTwigs = p.twigFrequency * twigSpan * p.leavesPerTwig * (1 - p.leafStart)
   const leafDensity = p.clumpFill + leavesOnTwigs * .42 + p.limbLeafFrequency * .46 + p.tipLeaves * .26
@@ -545,7 +555,7 @@ function distributeClumpMassLeaves(
       const taper = MathUtils.lerp(1, p.leafTipScale, Math.max(0, y) * .38)
       const scaleMul = (clump.leafScale ?? 1) * leafScaleFactorAt(position, leafEdits)
       const size = p.leafSize * (.82 + (random() - .5) * p.leafSizeVariance) * taper * scaleMul
-      const cell = Math.min(cells - 1, Math.floor(random() * cells))
+      const cell = Math.max(0, Math.min(cells - 1, Math.floor(random() * cells)))
       cards.push({
         position, right, up, normal,
         width: size * p.leafAspect, height: size,
@@ -569,6 +579,7 @@ function emitDensifyBrushCards(
   leafEdits: LeafEditSpec,
   cells: number,
 ) {
+  const safeCells = Math.max(1, Math.round(Number.isFinite(cells) ? cells : 1))
   for (const stroke of leafEdits.brushes) {
     if (stroke.kind !== 'densify' || stroke.strength <= 0) continue
     const br = rng(seedFor(seed ^ p.leafSeed, 17300 + stroke.id * 37))
@@ -604,7 +615,7 @@ function emitDensifyBrushCards(
       cards.push({
         position, right, up, normal,
         width: size * p.leafAspect, height: size,
-        cell: Math.min(cells - 1, Math.floor(br() * cells)),
+        cell: Math.max(0, Math.min(safeCells - 1, Math.floor(br() * safeCells))),
         shade: br(), spin,
       })
     }
@@ -619,7 +630,7 @@ export function distributeLeaves(limbs: Limb[], twigs: Twig[], env: Envelope, p:
   const radiusOf = shaping.radius ?? ((q: Vector3) => envelopeRadius(env, q))
   const cards: LeafCard[] = []
   const random = rng(seedFor(seed ^ p.leafSeed, 9100))
-  const cells = p.atlasCols * p.atlasRows
+  const cells = clampAtlasDim(p.atlasCols) * clampAtlasDim(p.atlasRows)
   const useUniform = Boolean(shaping.uniformDensity)
   const occupancy = useUniform ? new LeafOccupancyGrid(Math.max(.08, p.leafSize * .32)) : undefined
   const activeTwigIds = new Set<number>()
@@ -688,7 +699,7 @@ export function distributeLeaves(limbs: Limb[], twigs: Twig[], env: Envelope, p:
     const size = p.leafSize * Math.max(.1, 1 + (r[7] * 2 - 1) * p.leafSizeVariance) * (1 + (p.leafTipScale - 1) * along) * scaleMul
     cards.push({
       position, right, up, normal, width: size * p.leafAspect, height: size,
-      cell: Math.min(cells - 1, Math.floor(r[8] * cells)), shade: r[9], spin: (r[10] * 2 - 1) * p.randomRoll * Math.PI / 180,
+      cell: Math.max(0, Math.min(cells - 1, Math.floor(r[8] * cells))), shade: r[9], spin: (r[10] * 2 - 1) * p.randomRoll * Math.PI / 180,
       ...(clumpIndex !== undefined ? { clumpIndex } : {}),
     })
     occupancy?.add(position)
@@ -718,7 +729,8 @@ export function distributeLeaves(limbs: Limb[], twigs: Twig[], env: Envelope, p:
   const fillDepth = p.clumpFillDepth ** (1 - .7 * padFlatten)
   const fillRandom = rng(seedFor(seed ^ p.leafSeed, 9400))
   const emitClumpFill = () => {
-    env.clumps.forEach((clump, i) => {
+    for (let i = 0; i < env.clumps.length; i++) {
+      const clump = env.clumps[i]
       const isManual = Boolean(clump.manual)
       const r = isManual ? clump.radii.clone() : clump.radii.clone().multiplyScalar(p.clumpFillScale)
       const a = (r.x * r.y) ** 1.6, b = (r.x * r.z) ** 1.6, c = (r.y * r.z) ** 1.6
@@ -743,7 +755,13 @@ export function distributeLeaves(limbs: Limb[], twigs: Twig[], env: Envelope, p:
         const point = local.add(clump.center)
         if (!useUniform && !isManual) {
           // Legacy interior neighbor culling (replaced by 3D spatial hash in uniformDensity mode)
-          const hidden = env.clumps.some((other, j) => j !== i && clumpRadius(other, point, p.clumpFillScale) < .82)
+          let hidden = false
+          for (let j = 0; j < env.clumps.length; j++) {
+            if (j !== i && clumpRadius(env.clumps[j], point, p.clumpFillScale) < .82) {
+              hidden = true
+              break
+            }
+          }
           if (hidden) { pruned++; continue }
         }
         const n = point.clone().sub(clump.center).normalize()
@@ -752,7 +770,7 @@ export function distributeLeaves(limbs: Limb[], twigs: Twig[], env: Envelope, p:
         t.normalize().applyAxisAngle(n, (spin - .5) * 1.2)
         place(point, t, k, .5, false, isManual ? 0 : clumpGap, -1, i)
       }
-    })
+    }
   }
 
   if (useUniform) emitClumpFill()
@@ -798,13 +816,15 @@ export function cardPlanes(card: LeafCard, p: LeafParams): Basis[] {
     case 'tri': return [base, aroundUp(60), aroundUp(120)]
     case 'fan': {
       const k = Math.max(2, Math.round(p.fanCount))
-      return Array.from({ length: k }, (_, i) => {
+      const out: Basis[] = new Array(k)
+      for (let i = 0; i < k; i++) {
         const a = (i / (k - 1) - .5) * p.fanSpread * Math.PI / 180
         const up = card.up.clone().applyAxisAngle(card.normal, a)
         const right = card.right.clone().applyAxisAngle(card.normal, a)
         const tilt = (i % 2 ? 1 : -1) * .2
-        return { right, up: up.clone().applyAxisAngle(right, tilt), normal: card.normal.clone().applyAxisAngle(right, tilt), offset: i * .012 }
-      })
+        out[i] = { right, up: up.clone().applyAxisAngle(right, tilt), normal: card.normal.clone().applyAxisAngle(right, tilt), offset: i * .012 }
+      }
+      return out
     }
     default: return [base]
   }
@@ -816,8 +836,14 @@ export function buildCardGeometry(cards: LeafCard[], env: Envelope, p: LeafParam
   const curved = !shaping.flat && (Math.abs(p.leafFold) > .001 || Math.abs(p.leafCurl) > .001)
   const nx = curved ? 2 : 1, ny = curved ? 2 : 1
   const perPlane = (nx + 1) * (ny + 1)
-  const planes = cards.map(card => cardPlanes(card, p))
-  const total = planes.reduce((s, list) => s + list.length, 0) * perPlane
+  const planes: Basis[][] = new Array(cards.length)
+  let totalPlanes = 0
+  for (let c = 0; c < cards.length; c++) {
+    const list = cardPlanes(cards[c], p)
+    planes[c] = list
+    totalPlanes += list.length
+  }
+  const total = totalPlanes * perPlane
   const positions = new Float32Array(total * 3)
   const normals = new Float32Array(total * 3)
   const uvs = new Float32Array(total * 2)
@@ -828,24 +854,39 @@ export function buildCardGeometry(cards: LeafCard[], env: Envelope, p: LeafParam
   const inner = new Color(p.tintInner), outer = new Color(p.tintOuter)
   const color = new Color(), local = new Vector3(), world = new Vector3(), geo = new Vector3(), env3 = new Vector3()
   const regions = p.atlasRegions && p.atlasRegions.length > 0 ? p.atlasRegions : undefined
-  const canopyRegions = regions ? regions.filter(r => r.role !== 'accent') : undefined
-  const accentRegions = regions ? regions.filter(r => r.role === 'accent') : undefined
+  let canopyRegions: AtlasRegion[] | undefined
+  let accentRegions: AtlasRegion[] | undefined
+  if (regions) {
+    canopyRegions = []
+    accentRegions = []
+    for (let ri = 0; ri < regions.length; ri++) {
+      const r = regions[ri]
+      if (r.role === 'accent') accentRegions.push(r)
+      else canopyRegions.push(r)
+    }
+  }
   const pickWeightedRegion = (pool: AtlasRegion[], hash01: number): AtlasRegion => {
     let totalW = 0
-    for (const r of pool) totalW += Math.max(0.05, r.weight ?? 1)
+    for (let ri = 0; ri < pool.length; ri++) totalW += Math.max(0.05, pool[ri].weight ?? 1)
     let acc = hash01 * totalW
-    for (const r of pool) {
+    for (let ri = 0; ri < pool.length; ri++) {
+      const r = pool[ri]
       acc -= Math.max(0.05, r.weight ?? 1)
       if (acc <= 0) return r
     }
     return pool[pool.length - 1]
   }
 
-  const isAtlas = Boolean(regions) || p.atlasCols > 1 || p.atlasRows > 1
+  const atlasCols = clampAtlasDim(p.atlasCols)
+  const atlasRows = clampAtlasDim(p.atlasRows)
+  const totalCells = atlasCols * atlasRows
+  const isAtlas = Boolean(regions) || atlasCols > 1 || atlasRows > 1
   const atlasPad = isAtlas ? .008 : 0
   let v = 0
-  cards.forEach((card, c) => {
-    const col = card.cell % p.atlasCols, row = Math.floor(card.cell / p.atlasCols)
+  for (let c = 0; c < cards.length; c++) {
+    const card = cards[c]
+    const safeCell = Math.max(0, Math.min(totalCells - 1, Math.floor(Number.isFinite(card.cell) ? card.cell : 0)))
+    const col = safeCell % atlasCols, row = Math.floor(safeCell / atlasCols)
     const hashBits = ((c * 2654435761 + Math.round(card.shade * 997)) >>> 0)
     const hash01 = (hashBits & 0xffff) / 65536
     // Non-uniform asymmetric atlas region selection: smaller tip/accent cards prefer small accent regions when present!
@@ -862,7 +903,9 @@ export function buildCardGeometry(cards: LeafCard[], env: Envelope, p: LeafParam
     // Gentle warm-cool painterly shift softens repeating card boundaries into continuous cloud billows
     const warmShift = (card.shade - .5) * p.tintVariance * .24
     const cs = Math.cos(card.spin), sn = Math.sin(card.spin)
-    for (const plane of planes[c]) {
+    const cardPlaneList = planes[c]
+    for (let pi = 0; pi < cardPlaneList.length; pi++) {
+      const plane = cardPlaneList[pi]
       for (let j = 0; j <= ny; j++) {
         for (let i = 0; i <= nx; i++) {
           const u = i / nx, w = j / ny
@@ -878,10 +921,19 @@ export function buildCardGeometry(cards: LeafCard[], env: Envelope, p: LeafParam
           const n = geo.lerp(env3, p.normalSpherize)
           if (n.lengthSq() < 1e-8) n.copy(env3)
           n.normalize()
-          positions.set([world.x, world.y, world.z], v * 3)
-          normals.set([n.x, n.y, n.z], v * 3)
-          centers.set([card.position.x, card.position.y, card.position.z], v * 3)
-          corners.set([x * cs - y * sn, x * sn + y * cs], v * 2)
+          const v3i = v * 3
+          const v2i = v * 2
+          positions[v3i] = world.x
+          positions[v3i + 1] = world.y
+          positions[v3i + 2] = world.z
+          normals[v3i] = n.x
+          normals[v3i + 1] = n.y
+          normals[v3i + 2] = n.z
+          centers[v3i] = card.position.x
+          centers[v3i + 1] = card.position.y
+          centers[v3i + 2] = card.position.z
+          corners[v2i] = x * cs - y * sn
+          corners[v2i + 1] = x * sn + y * cs
           if (reg) {
             const padX = Math.min(reg.w * 0.16, Math.max(0.002, reg.padding))
             const padY = Math.min(reg.h * 0.16, Math.max(0.002, reg.padding))
@@ -889,11 +941,13 @@ export function buildCardGeometry(cards: LeafCard[], env: Envelope, p: LeafParam
             const sv = 1 - w
             const uvX = reg.x + padX + su * (reg.w - 2 * padX)
             const uvYTop = reg.y + padY + sv * (reg.h - 2 * padY)
-            uvs.set([uvX, 1 - uvYTop], v * 2)
+            uvs[v2i] = uvX
+            uvs[v2i + 1] = 1 - uvYTop
           } else {
             const tu = isAtlas ? atlasPad + (flipU ? 1 - u : u) * (1 - 2 * atlasPad) : u
             const tv = isAtlas ? atlasPad + (1 - w) * (1 - 2 * atlasPad) : (1 - w)
-            uvs.set([(col + tu) / p.atlasCols, 1 - (row + tv) / p.atlasRows], v * 2)
+            uvs[v2i] = (col + tu) / atlasCols
+            uvs[v2i + 1] = 1 - (row + tv) / atlasRows
           }
           const colorMass = clamp(shaping.colorMass ?? 0)
           if (shaping.colorAt) {
@@ -954,7 +1008,10 @@ export function buildCardGeometry(cards: LeafCard[], env: Envelope, p: LeafParam
               : undefined
             applyLeafTintAt(world, shaping.leafEdits, color, manualHint)
           }
-          colors.set([color.r, color.g, color.b], v * 3)
+          const v3c = v * 3
+          colors[v3c] = color.r
+          colors[v3c + 1] = color.g
+          colors[v3c + 2] = color.b
           v++
         }
       }
@@ -966,7 +1023,7 @@ export function buildCardGeometry(cards: LeafCard[], env: Envelope, p: LeafParam
         }
       }
     }
-  })
+  }
   return toGeometry(positions, normals, uvs, colors, centers, corners, indices)
 }
 
@@ -1073,7 +1130,7 @@ function placeDrapeAnchors(
 ): { rawAnchors: DrapeAnchor[]; pruned: number } {
   const radiusOf = shaping.radius ?? ((q: Vector3) => envelopeRadius(env, q))
   const random = rng(seedFor(seed ^ p.leafSeed, 9850))
-  const cells = p.atlasCols * p.atlasRows
+  const cells = clampAtlasDim(p.atlasCols) * clampAtlasDim(p.atlasRows)
   const envMinY = env.center.y - env.radii.y
   const envHeight = Math.max(.5, env.radii.y * 2)
 
@@ -1110,7 +1167,7 @@ function placeDrapeAnchors(
       radialXZ,
       dropLen,
       width,
-      cell: Math.min(cells - 1, Math.floor(clearance * cells)),
+      cell: Math.max(0, Math.min(cells - 1, Math.floor(clearance * cells))),
       shade,
       yawJitter: (azimuth - .5) * 2.5,
       swayDir: (sway - .5) * 2,
@@ -1189,10 +1246,14 @@ function buildDrapeGeometry(
   const archBase = .22 + Math.max(0, -p.leafCurl) * .24
   const DOWN = new Vector3(0, -1, 0)
 
+  const atlasCols = clampAtlasDim(p.atlasCols)
+  const atlasRows = clampAtlasDim(p.atlasRows)
+  const totalCells = atlasCols * atlasRows
   let v = 0
   for (const anc of anchors) {
-    const atlasCol = anc.cell % p.atlasCols
-    const atlasRow = Math.floor(anc.cell / p.atlasCols)
+    const safeCell = Math.max(0, Math.min(totalCells - 1, Math.floor(Number.isFinite(anc.cell) ? anc.cell : 0)))
+    const atlasCol = safeCell % atlasCols
+    const atlasRow = Math.floor(safeCell / atlasCols)
     const shade = 1 + (anc.shade * 2 - 1) * p.tintVariance
     const halfW = anc.width * widthBoost * .5
     tangentXZ.set(-anc.radialXZ.z, 0, anc.radialXZ.x)
@@ -1264,8 +1325,8 @@ function buildDrapeGeometry(
         corners[v * 2] = 0
         corners[v * 2 + 1] = 0
         // UV: s=0 (top anchor) -> v=1 (top of texture); s=1 (trailing tip) -> v=0 (bottom of texture)
-        uvs[v * 2] = (atlasCol + (anc.swayDir < 0 ? 1 - i : i)) / p.atlasCols
-        uvs[v * 2 + 1] = 1 - (atlasRow + s) / p.atlasRows
+        uvs[v * 2] = (atlasCol + (anc.swayDir < 0 ? 1 - i : i)) / atlasCols
+        uvs[v * 2 + 1] = 1 - (atlasRow + s) / atlasRows
 
         const rho = radiusOf(world)
         const outMix = clamp((rho - .28) / .78)

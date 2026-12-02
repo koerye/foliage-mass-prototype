@@ -71,6 +71,8 @@ const defaultPresetForKind: Record<TreeKind, PresetId> = {
   fern: 'fern',
   flowerbed: 'flowerbed-stemmed',
   botanical: 'botanical-shrub-a',
+  underwater: 'underwater-coral-pink',
+  vine: 'vine-lush-ivy',
 }
 
 export function createAiPart(kind: TreeKind, label?: string, seed?: number): AiPart {
@@ -454,6 +456,8 @@ const PROPORTIONAL_PATHS = new Set([
   'palm.frondCount', 'palm.frondLength', 'palm.frondWidth',
   'flowerbed.count', 'flowerbed.spread', 'flowerbed.height',
   'flowerbed.stemRadius', 'flowerbed.stemLeafSize', 'flowerbed.flowerSize',
+  'underwater.count', 'underwater.height', 'underwater.spread', 'underwater.thickness',
+  'vine.strandCount', 'vine.stemRadius', 'vine.tendrilCount', 'vine.tendrilLength', 'vine.leafSize', 'vine.flowerSize',
 ])
 
 /** Signed / offset shape paths that shift by the same delta across multi-part peers. */
@@ -466,6 +470,8 @@ const DELTA_PATHS = new Set([
   'branches.droop', 'branches.tipCurl', 'branches.radiusRatio',
   'branches.childStart', 'branches.childAngle', 'branches.childLength', 'branches.childDroop',
   'branches.offsetX', 'branches.offsetY', 'branches.offsetZ',
+  'vine.leafSparsity', 'vine.flowerDensity', 'vine.wrapTightness', 'vine.clumpiness',
+  'vine.stemTwist', 'vine.stemWobble', 'vine.surfaceClearance',
 ])
 
 const WOODY_KINDS = new Set<TreeKind>(['broadleaf', 'conifer', 'palm'])
@@ -501,6 +507,8 @@ export function wholeSyncTargets(scene: AiSceneSpec, lead: AiPart, path: string,
   if (path.startsWith('bamboo.')) return scene.parts.filter(p => p.spec.kind === 'bamboo')
   if (path.startsWith('lotus.')) return scene.parts.filter(p => p.spec.kind === 'lotus')
   if (path.startsWith('flowerbed.')) return scene.parts.filter(p => p.spec.kind === 'flowerbed')
+  if (path.startsWith('underwater.')) return scene.parts.filter(p => p.spec.kind === 'underwater')
+  if (path.startsWith('vine.')) return scene.parts.filter(p => p.spec.kind === 'vine')
   // ground.*, flowers.*, trunk.* (non-bark), crown.*, branches.* sync across all parts sharing the lead kind
   const sameKind = scene.parts.filter(p => p.spec.kind === lead.spec.kind)
   return sameKind.length ? sameKind : [lead]

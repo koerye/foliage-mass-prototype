@@ -1440,6 +1440,8 @@ export function analyzePlantImage(source: PixelBuffer, imageName = '参考图植
     fern: '蕨类',
     flowerbed: '花丛',
     botanical: '风格化手绘植物',
+    underwater: '水底植物',
+    vine: '攀爬藤蔓',
   }
   const styleNames: Record<LeafStyle, string> = {
     painted: '手绘色块叶簇', feathery: '羽叶细枝',

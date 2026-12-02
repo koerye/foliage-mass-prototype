@@ -113,6 +113,8 @@ export const CANVAS_SNAPSHOT_SCRIPT = `(() => {
   if (window.__studio && typeof window.__studio.snapshotCanvas === 'function') return window.__studio.snapshotCanvas();
   if (window.__aiStudio && typeof window.__aiStudio.snapshotCanvas === 'function') return window.__aiStudio.snapshotCanvas();
   if (window.__rockStudio && typeof window.__rockStudio.snapshotCanvas === 'function') return window.__rockStudio.snapshotCanvas();
+  if (window.__clayStudio && typeof window.__clayStudio.snapshotCanvas === 'function') return window.__clayStudio.snapshotCanvas();
+  if (window.__sketchStudio && typeof window.__sketchStudio.snapshotCanvas === 'function') return window.__sketchStudio.snapshotCanvas();
   if (window.__sceneStudio && typeof window.__sceneStudio.snapshot === 'function') return window.__sceneStudio.snapshot();
   const c = document.querySelector('#canvas canvas, canvas');
   return c ? c.toDataURL('image/png') : '';
@@ -122,6 +124,7 @@ export const PRE_CAPTURE_RENDER_SCRIPT = `new Promise(resolve => {
   if (window.__studio && typeof window.__studio.snapshotCanvas === 'function') window.__studio.snapshotCanvas();
   if (window.__aiStudio && typeof window.__aiStudio.snapshotCanvas === 'function') window.__aiStudio.snapshotCanvas();
   if (window.__rockStudio && typeof window.__rockStudio.snapshotCanvas === 'function') window.__rockStudio.snapshotCanvas();
+  if (window.__clayStudio && typeof window.__clayStudio.snapshotCanvas === 'function') window.__clayStudio.snapshotCanvas();
   if (window.__sceneStudio && typeof window.__sceneStudio.snapshot === 'function') window.__sceneStudio.snapshot();
   requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
 })`
@@ -131,6 +134,8 @@ function detectWorkbench(urlStr) {
   if (s.includes('scene.html')) return 'scene'
   if (s.includes('ai.html')) return 'ai'
   if (s.includes('rock.html')) return 'rock'
+  if (s.includes('clay.html')) return 'clay'
+  if (s.includes('sketch.html')) return 'sketch'
   if (s.includes('legacy.html')) return 'legacy'
   return 'broadleaf'
 }
@@ -181,8 +186,10 @@ async function waitForStudioReady(win, workbench, timeoutMs = 15000) {
   const globalName = workbench === 'scene' ? '__sceneStudio'
     : workbench === 'ai' ? '__aiStudio'
       : workbench === 'rock' ? '__rockStudio'
-        : workbench === 'legacy' ? 'document'
-          : '__studio'
+        : workbench === 'clay' ? '__clayStudio'
+          : workbench === 'sketch' ? '__sketchStudio'
+            : workbench === 'legacy' ? 'document'
+              : '__studio'
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (win.isDestroyed()) throw new Error('Window closed')
@@ -208,6 +215,8 @@ async function navigateWindow(win, workbench, query) {
     scene: 'scene.html',
     ai: 'ai.html',
     rock: 'rock.html',
+    clay: 'clay.html',
+    sketch: 'sketch.html',
     legacy: 'legacy.html',
   }
   const file = pageMap[workbench] || 'broadleaf.html'
@@ -243,6 +252,7 @@ async function handleBridgeCommand(action, params = {}) {
           if (window.__sceneStudio) return { name: window.__sceneStudio.scene.name, stats: window.__sceneStudio.stats(), wind: window.__sceneStudio.scene.wind };
           if (window.__aiStudio) return { name: window.__aiStudio.scene.name, stats: window.__aiStudio.stats };
           if (window.__rockStudio) return { name: window.__rockStudio.getSpec().name, stats: window.__rockStudio.stats() };
+          if (window.__clayStudio) return { name: window.__clayStudio.getSpec().name, stats: window.__clayStudio.stats() };
           return null;
         })()`)
       } catch {}
@@ -405,6 +415,8 @@ function installAppMenu() {
         { label: '❖ 场景组装工作台', accelerator: 'CmdOrCtrl+2', click: () => mainWindow && void navigateWindow(mainWindow, 'scene') },
         { label: '✦ AI 模式', accelerator: 'CmdOrCtrl+3', click: () => mainWindow && void navigateWindow(mainWindow, 'ai') },
         { label: '◈ 石头工作台', accelerator: 'CmdOrCtrl+4', click: () => mainWindow && void navigateWindow(mainWindow, 'rock') },
+        { label: '🍄 粘土植物工作台', accelerator: 'CmdOrCtrl+5', click: () => mainWindow && void navigateWindow(mainWindow, 'clay') },
+        { label: '✏️ 3D 画线造树工作台', accelerator: 'CmdOrCtrl+6', click: () => mainWindow && void navigateWindow(mainWindow, 'sketch') },
         { type: 'separator' },
         { label: '新开副屏窗口（树木工作台）', click: () => createWindow('broadleaf.html', false) },
         { label: '新开副屏窗口（场景组装）', click: () => createWindow('scene.html', false) },
@@ -442,6 +454,14 @@ function installAppMenu() {
           },
         },
         { label: '📂 打开本地数据与导出目录', click: () => void shell.openPath(activeDataDir) },
+        {
+          label: '🟠 打开 Blender 桥接导出目录',
+          click: () => {
+            const bridgeDir = path.join(activeDataDir, 'exports', 'blender-bridge')
+            fs.mkdirSync(bridgeDir, { recursive: true })
+            void shell.openPath(bridgeDir)
+          },
+        },
         { type: 'separator' },
         { role: 'reload', label: '刷新当前工作台' },
         { role: 'toggleDevTools', label: '开发者工具 (F12)', accelerator: 'F12' },
@@ -540,6 +560,20 @@ function registerDesktopIpc() {
     clipboard.writeText(snippet)
     return snippet
   })
+
+  ipcMain.handle('desktop:pick-blender-exe', async () => {
+    const win = BrowserWindow.getFocusedWindow() || mainWindow
+    const filters = process.platform === 'win32'
+      ? [{ name: 'Blender 可执行程序', extensions: ['exe'] }]
+      : undefined
+    const res = await dialog.showOpenDialog(win, {
+      title: '选择本机 Blender 可执行程序',
+      properties: ['openFile'],
+      filters,
+    })
+    if (res.canceled || !res.filePaths?.length) return { canceled: true }
+    return { canceled: false, filePath: res.filePaths[0] }
+  })
 }
 
 async function boot() {
@@ -548,16 +582,21 @@ async function boot() {
   seedBundledDataIfEmpty(activeDataDir)
   activeTokenFile = resolveTokenFile(activeDataDir)
 
-  const preferredPort = Number(getArgValue('--port') || process.env.VEG_BRIDGE_PORT || 27890)
+  const rawPort = Number(getArgValue('--port') || process.env.VEG_BRIDGE_PORT || 27890)
+  const preferredPort = Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : 0
   const distDir = app.isPackaged
     ? path.join(app.getAppPath(), 'dist')
     : path.join(PROJECT_ROOT, 'dist')
+  const blenderAddonPath = app.isPackaged
+    ? path.join(process.resourcesPath, 'blender', 'vegetation_studio_bridge.py')
+    : path.join(PROJECT_ROOT, 'blender', 'vegetation_studio_bridge.py')
 
   appServer = await startAppServer({
     distDir,
     dataDir: activeDataDir,
     preferredPort,
     appVersion: app.getVersion(),
+    addonPath: blenderAddonPath,
     onBridgeCommand: handleBridgeCommand,
   })
 

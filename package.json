@@ -27,12 +27,17 @@
       "mcp/**/*",
       "scripts/presets-plugin.mjs",
       "scripts/textures-plugin.mjs",
+      "scripts/blender-bridge-plugin.mjs",
       "!electron/dev-runner.mjs"
     ],
     "extraResources": [
       {
         "from": "mcp",
         "to": "mcp"
+      },
+      {
+        "from": "blender",
+        "to": "blender"
       },
       {
         "from": "user-presets",

@@ -107,6 +107,29 @@
 .s-top { grid-template-columns: 86px 1fr 34px; margin-bottom: 4px; }
 .s-top select { grid-column: 2 / 4; }
 .s-top button { padding: 2px 4px; font-size: 13px; }
+.eco-filter-bar {
+  display: flex; flex-wrap: wrap; gap: 4px; margin: 2px 0 6px;
+}
+.eco-pill {
+  display: inline-flex; align-items: center; gap: 3px;
+  min-height: 22px; padding: 2px 7px; border-radius: 999px;
+  border: 1px solid #d5dacb; background: #f6f7f0; color: #3d5843;
+  font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  transition: background .12s ease, border-color .12s ease;
+}
+.eco-pill:hover { background: #eaeedf; border-color: #bcc7b2; }
+.eco-pill[aria-pressed="true"] {
+  background: #2f5a3f; border-color: #2f5a3f; color: #fff;
+}
+.eco-pill-cnt {
+  font-size: 10px; opacity: .82; font-variant-numeric: tabular-nums;
+}
+.eco-empty-hint {
+  margin: 0 0 6px; padding: 6px 8px; border-radius: 6px;
+  border: 1px dashed #cdd5c2; background: #f6f7f0; color: #5b7260;
+  font-size: 11px; line-height: 1.45;
+}
+.eco-empty-hint[hidden] { display: none; }
 .s-section { margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--frame); }
 .s-section summary { font-weight: 700; cursor: pointer; font-size: 12px; padding-bottom: 5px; color: #2f4a35; }
 .s-note { color: var(--muted); font-size: 11px; line-height: 1.5; margin: 2px 0 6px; }
@@ -244,3 +267,43 @@ path.st-handle:hover, path.st-handle.is-active, .st-handle:hover path, .st-handl
 
 .glb-pop-foot { flex-wrap: wrap; }
 #glb-opt-lod-zip { font-weight: 600; }
+
+/* Vine Host Import & Path Controls in Tree Studio */
+.vine-host-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 4px 0 8px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: #f4f6ee;
+  border: 1px solid #dbe1d1;
+}
+.vine-host-row {
+  display: flex;
+  gap: 5px;
+}
+.vine-host-row button {
+  flex: 1 1 auto;
+  min-height: 27px;
+  font-size: 11px;
+  padding: 3px 7px;
+}
+.vine-host-status {
+  font-size: 11px;
+  line-height: 1.4;
+  color: #3d5b44;
+  background: #edf2e7;
+  border: 1px solid #d5dec9;
+  border-radius: 5px;
+  padding: 4px 7px;
+  word-break: break-word;
+}
+.vine-host-status.is-error {
+  color: #9b2626;
+  background: #fdecec;
+  border-color: #e6b8b8;
+}
+.st-mode-tabs button[hidden],
+.st-pane[hidden] { display: none; }
+

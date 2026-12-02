@@ -51,6 +51,13 @@ export const lightingPresets = {
     hemiSky: '#f0fbf5', hemiGround: '#98b9a6', hemiIntensity: 1.46,
     shadowColor: '#3c5d58', shadowOpacity: .15, exposure: 1.12,
   },
+  underwater: {
+    label: '浅海珊瑚光', bg: '#0c2736',
+    keyColor: '#dff9ff', keyIntensity: 2.30, keyDir: [.72, 1.92, .96] as const,
+    fillColor: '#4ec6d8', fillIntensity: .85,
+    hemiSky: '#7ee2ee', hemiGround: '#194959', hemiIntensity: 1.42,
+    shadowColor: '#092433', shadowOpacity: .20, exposure: 1.08,
+  },
 } as const
 export type LightingPreset = keyof typeof lightingPresets
 export const background = lightingPresets.neutral.bg

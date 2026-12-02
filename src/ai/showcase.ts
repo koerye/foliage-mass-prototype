@@ -1,6 +1,7 @@
 // Built-in finished AI Mode showcase library — every crafted AI template tree
 // is permanently registered here using 100% exposed Vegetation Studio procedural
 // algorithms, traced spines, cloud pads, modeled grass blades, and stylized shading.
+import type { EcologicalCategory } from '../ecology'
 import { defaultAccents, presetSpec } from '../tree/spec'
 import type { LightingPreset } from '../viewport'
 import type { AiSceneSpec } from './scene'
@@ -12,6 +13,7 @@ export interface AiShowcaseEntry {
   tag: string
   lighting: LightingPreset
   thumbnail: string
+  ecoCategory?: EcologicalCategory
   /** Optional Substance procedural bark template applied automatically when loading this showcase. */
   barkTemplate?: string
   build: () => AiSceneSpec
@@ -739,6 +741,7 @@ export const aiShowcases: AiShowcaseEntry[] = [
     tag: '6 部件古树',
     lighting: 'celestial',
     thumbnail: './showcases/wishing-tree.jpg',
+    ecoCategory: 'forest',
     barkTemplate: 'bark-painterly-driftwood',
     build: wishingTreeShowcase,
   },
@@ -749,6 +752,7 @@ export const aiShowcases: AiShowcaseEntry[] = [
     tag: '4 部件花灌木',
     lighting: 'ghibli',
     thumbnail: './showcases/flowering-bush.jpg',
+    ecoCategory: 'terrestrial',
     build: floweringBushShowcase,
   },
   {
@@ -758,6 +762,7 @@ export const aiShowcases: AiShowcaseEntry[] = [
     tag: '6 部件古樱',
     lighting: 'sakura',
     thumbnail: './showcases/sakura-twist.jpg',
+    ecoCategory: 'forest',
     build: twistedSakuraShowcase,
   },
   {
@@ -767,6 +772,7 @@ export const aiShowcases: AiShowcaseEntry[] = [
     tag: '5 部件盆景',
     lighting: 'sakura',
     thumbnail: './showcases/sakura.jpg',
+    ecoCategory: 'forest',
     build: sakuraBonsaiShowcase,
   },
 ]

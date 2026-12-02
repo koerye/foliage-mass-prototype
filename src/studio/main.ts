@@ -1,21 +1,24 @@
 ﻿import '../style.css'
 import './studio.css'
-import { Box3, Vector3, type Texture } from 'three'
+import { Box3, Group, Matrix4, Mesh, Vector3, type Object3D, type Texture } from 'three'
 import { lightingPresets, Viewer, type Camera, type LightingPreset } from '../viewport'
 import { exportGlb } from '../export-glb'
-import { buildTree, isOptimizeOnlyParam, isWoodOnlyParam, views, type TreeAsset, type View } from '../tree/assemble'
+import { buildTree, isOptimizeOnlyParam, isWoodOnlyParam, views, type BuildTreeOptions, type TreeAsset, type View } from '../tree/assemble'
 import { barkClayView } from '../tree/bark-material'
 import { CrownEnvelope, defaultHandles } from '../tree/envelope'
 import { buildSkeleton } from '../tree/skeleton'
 import { lodPresets, optimizeAt, solveForTriangleBudget } from '../tree/optimize'
-import { defaultOptimize, parseTreeSpec, presetIds, presets, presetSpec, type BranchEdit, type LeafNormalEditSpec, type PresetId, type TreeKind, type TreeSpec } from '../tree/spec'
+import { defaultOptimize, defaultVine, parseTreeSpec, presetIds, presets, presetSpec, type BranchEdit, type LeafNormalEditSpec, type PresetId, type TreeKind, type TreeSpec, type VinePathSpec } from '../tree/spec'
+import { buildHostMeshIndexFromObject, buildVinePreviewHost, type HostMeshIndex, type VinePreviewHostResult } from '../tree/vine-host'
+import { parseHostGlbArrayBuffer, type ImportedGlbHostResult } from '../tree/vine-host-import'
 import { CrownEditor, type EditSubMode, type GizmoKind, type NormalTool } from './editor'
 import { bindEditToolsUi, editToolsHtml } from './editor-ui'
 import { bindGlbExportPopover } from './glb-export-ui'
 import { bindPanel, panelHtml, setPath } from './panel'
 import { createDefaultOverrideStore } from './default-overrides'
-import { mountPresetLibrary } from './preset-library'
-import { captureViewportThumbnail, createPresetStore, deepClone } from './preset-store'
+import { mountPresetLibrary, type PresetLibraryTab, type ShowcaseOption } from './preset-library'
+import { captureViewportThumbnail, createPresetStore, deepClone, type SavedPreset } from './preset-store'
+import { classifyPresetId, ecologicalCategories, ecologicalMeta, inferSavedPresetEcoCategory, inferTreeEcoCategory, type EcologicalCategory } from '../ecology'
 import { bindTextureSlots, createTextureRegistry, editableTextureSlots, type AllTextureSlot, type EditableTextureSlot } from './texture-slots'
 import { captureCustomRegistryTextures, decodeSavedTextureMap, parseSavedTextureMap, type SavedTextureMap } from './texture-serialize'
 import { activityLog, initStudioLogging } from './activity-log'
@@ -72,6 +75,8 @@ const presetGroups: [string, PresetId[]][] = [
   ['棕榈树', presetIds.filter(id => presets[id].kind === 'palm')],
   ['竹子', presetIds.filter(id => presets[id].kind === 'bamboo')],
   ['荷花水生', presetIds.filter(id => presets[id].kind === 'lotus')],
+  ['水底植物 · 10 套高精库', presetIds.filter(id => presets[id].kind === 'underwater')],
+  ['藤蔓植物 · 3 套高精库', presetIds.filter(id => presets[id].kind === 'vine')],
   ['低矮植物', lowIds],
   ['花丛模板', presetIds.filter(id => presets[id].kind === 'flowerbed')],
 ]
@@ -84,6 +89,8 @@ byId('app').innerHTML = `
   <nav aria-label="项目操作">
     <a class="b-link" href="./ai.html" title="空白工程 · 拖图自动生成并暴露全部参数能力">✦ AI 模式</a>
     <a class="b-link" href="./rock.html" title="风格化石头工作台 · 切面雕刻与赛璐璐">◈ 石头工作台</a>
+    <a class="b-link" href="./clay.html" title="粘土体块植物工作台 · 哑光粘土松树、圆冠橡树与林地小品">🍄 粘土植物</a>
+    <a class="b-link" href="./sketch.html" title="3D 画线造树工作台 · 3D 视口磁吸画线一键生成树木">✏️ 画线造树</a>
     <a class="b-link" href="./scene.html" title="场景组装工作台 · 自由摆放树木花草石头查看整体效果">❖ 场景组装</a>
     <a class="b-link" href="./legacy.html">旧版工作台</a>
     <button id="tex-editor" class="tg-open-btn" title="打开 Substance 风格树叶/树皮程序化贴图节点编辑器">◈ 贴图编辑</button>
@@ -145,9 +152,17 @@ byId('app').innerHTML = `
   <form class="inspector panel s-inspector" id="form" aria-label="树木参数" onsubmit="return false">
     <header class="inspect-head"><h2>树木参数</h2><button id="reset" type="button">恢复预设</button></header>
     <div class="s-scroll" id="panel">
+      <div class="eco-filter-bar" id="eco-filter-bar" role="group" aria-label="生态分类筛选">
+        <button type="button" class="eco-pill" data-eco-filter="all" aria-pressed="true">全部 <span class="eco-pill-cnt">${presetIds.length}</span></button>
+        ${ecologicalCategories.map(c => {
+          const cnt = presetIds.filter(id => classifyPresetId(id) === c).length
+          return `<button type="button" class="eco-pill" data-eco-filter="${c}" aria-pressed="false">${ecologicalMeta[c].icon} ${ecologicalMeta[c].label} <span class="eco-pill-cnt">${cnt}</span></button>`
+        }).join('')}
+      </div>
       <label class="s-field s-top"><span>树种预设</span><select id="preset">
-        ${presetGroups.map(([label, ids]) => `<optgroup label="${label}">${ids.map(id => `<option value="${id}">${presets[id].name}</option>`).join('')}</optgroup>`).join('')}
+        ${presetGroups.map(([label, ids]) => `<optgroup label="${label}">${ids.map(id => `<option value="${id}" data-eco="${classifyPresetId(id)}">${presets[id].name}</option>`).join('')}</optgroup>`).join('')}
       </select><i></i></label>
+      <div class="eco-empty-hint" id="eco-empty-hint" hidden></div>
       <div class="dp-bar" id="default-preset-bar">
         <button type="button" id="save-default" class="dp-save-btn" title="将当前参数保存并替换当前内置默认预设（写入本地文件，刷新后永久生效）">★ 保存替换默认预设</button>
         <button type="button" id="reset-factory" class="dp-factory-btn" title="清除自定义覆盖，恢复出厂内置默认参数" hidden>恢复出厂</button>
@@ -190,11 +205,12 @@ interface TreeDefaultOverride {
 
 const validLightingKeys = new Set<string>(Object.keys(lightingPresets))
 function defaultLightingForPreset(id: PresetId): LightingPreset {
-  return id === 'broadleaf-wishing' ? 'celestial'
-    : id === 'broadleaf-sakura' ? 'sakura'
-      : id.startsWith('conifer') ? 'forest'
-        : id === 'broadleaf-maple' || id === 'broadleaf-willow' || id.startsWith('palm') ? 'ghibli'
-          : 'neutral'
+  return id.startsWith('underwater-') ? 'underwater'
+    : id === 'broadleaf-wishing' ? 'celestial'
+      : id === 'broadleaf-sakura' ? 'sakura'
+        : id.startsWith('conifer') ? 'forest'
+          : id === 'broadleaf-maple' || id === 'broadleaf-willow' || id.startsWith('palm') ? 'ghibli'
+            : 'neutral'
 }
 
 function parseTreeDefaultOverride(raw: unknown, id: PresetId): TreeDefaultOverride {
@@ -254,12 +270,12 @@ if (bootOverride) {
   lastAppliedOverrideSnap = JSON.stringify(bootOverride)
 }
 const kindLabels: Record<TreeKind, string> = {
-  broadleaf: '阔叶树', conifer: '针叶树', palm: '棕榈树', bamboo: '竹子', lotus: '荷花', grass: '草丛', fern: '蕨类', flowerbed: '花丛模板', botanical: '风格化植物',
+  broadleaf: '阔叶树', conifer: '针叶树', palm: '棕榈树', bamboo: '竹子', lotus: '荷花', grass: '草丛', fern: '蕨类', flowerbed: '花丛模板', botanical: '风格化植物', underwater: '水底植物', vine: '攀爬藤蔓',
 }
 let asset: TreeAsset | undefined
 let view: View = 'final'
 function defaultCameraForPlant(plant: TreeSpec): Camera {
-  if (plant.kind === 'botanical') return 'angle'
+  if (plant.kind === 'botanical' || plant.kind === 'underwater' || plant.kind === 'vine') return 'angle'
   if (plant.kind !== 'lotus') return 'front'
   return plant.lotus.withStems ? 'angle' : 'top'
 }
@@ -273,10 +289,123 @@ function syncCameraButtons() {
 }
 const registry = createTextureRegistry()
 const textures = registry.textures
+
+const studioStageRoot = new Group()
+studioStageRoot.name = 'StudioStageRoot'
+
+const vineHostKindLabels: Record<string, string> = {
+  none: '无宿主（自由螺旋）',
+  pillar: '雕花石柱',
+  tree: '树木主干',
+  rock: '风格化岩石',
+  wall: '砌石墙体',
+  'custom-glb': '自定义 GLB/glTF',
+}
+
+const vineHostState: {
+  previewKey: string
+  previewHost?: VinePreviewHostResult
+  customFilename?: string
+  customResult?: ImportedGlbHostResult
+  customIndex?: HostMeshIndex
+  includeHostInExport: boolean
+  errorBanner?: string
+} = {
+  previewKey: '',
+  includeHostInExport: false,
+}
+
+function disposeObjectResources(root: Object3D) {
+  root.traverse(o => {
+    if (!(o instanceof Mesh)) return
+    o.geometry?.dispose()
+    const mats = Array.isArray(o.material) ? o.material : [o.material]
+    for (const m of mats) {
+      if (!m) continue
+      for (const v of Object.values(m)) {
+        if (v && typeof v === 'object' && 'isTexture' in v && typeof (v as Texture).dispose === 'function') {
+          ;(v as Texture).dispose()
+        }
+      }
+      m.dispose()
+    }
+  })
+}
+
+function resolveStudioVineBuildOpts(s: TreeSpec): {
+  buildOpts?: BuildTreeOptions
+  displayHost?: Group
+  statusText: string
+  isError: boolean
+} {
+  if (s.kind !== 'vine') return { statusText: '', isError: false }
+  const v = s.vine ?? defaultVine
+  if (v.hostKind === 'custom-glb') {
+    if (vineHostState.customResult && vineHostState.customIndex) {
+      const warnSuffix = vineHostState.customResult.warnings.length > 0
+        ? `（${vineHostState.customResult.warnings[0]}）`
+        : ''
+      return {
+        buildOpts: {
+          hostObject: vineHostState.customResult.group,
+          hostIndex: vineHostState.customIndex,
+        },
+        displayHost: vineHostState.customResult.group,
+        statusText: vineHostState.errorBanner
+          ?? `已载入宿主「${vineHostState.customFilename}」· ${vineHostState.customResult.meshCount} 网格 · ${fmt.format(vineHostState.customResult.triangleCount)} 面${warnSuffix}`,
+        isError: Boolean(vineHostState.errorBanner),
+      }
+    }
+    return {
+      statusText: vineHostState.errorBanner ?? '尚未导入自定义 GLB/glTF（当前按自由螺旋生成）',
+      isError: Boolean(vineHostState.errorBanner),
+    }
+  }
+  if (v.hostKind === 'none') {
+    return {
+      statusText: vineHostState.errorBanner ?? '当前宿主：无（自由攀爬螺旋）',
+      isError: Boolean(vineHostState.errorBanner),
+    }
+  }
+  const key = `${v.hostKind}:${v.hostSeed}`
+  if (vineHostState.previewKey !== key || !vineHostState.previewHost) {
+    if (vineHostState.previewHost) {
+      studioStageRoot.remove(vineHostState.previewHost.group)
+      vineHostState.previewHost.dispose()
+    }
+    vineHostState.previewHost = buildVinePreviewHost(v.hostKind, v.hostSeed)
+    vineHostState.previewKey = key
+  }
+  const preview = vineHostState.previewHost
+  return {
+    buildOpts: preview ? { hostIndex: preview.index } : undefined,
+    displayHost: preview?.group,
+    statusText: vineHostState.errorBanner ?? `当前宿主：${vineHostKindLabels[v.hostKind] ?? v.hostKind}（种子 ${v.hostSeed}）`,
+    isError: Boolean(vineHostState.errorBanner),
+  }
+}
+
+function syncVineHostUi() {
+  const statusEl = document.getElementById('vine-host-status')
+  const exportHostCb = document.getElementById('vine-export-host') as HTMLInputElement | null
+  if (exportHostCb) exportHostCb.checked = vineHostState.includeHostInExport
+  if (!statusEl) return
+  if (spec.kind !== 'vine') {
+    statusEl.textContent = ''
+    statusEl.classList.remove('is-error')
+    return
+  }
+  const info = resolveStudioVineBuildOpts(spec)
+  statusEl.textContent = info.statusText
+  statusEl.classList.toggle('is-error', info.isError)
+}
+
 function buildStudioTree(treeSpec: TreeSpec) {
   const leafSource = sceneEditAppearance.leafTexture
+  const vineInfo = resolveStudioVineBuildOpts(treeSpec)
   return buildTree(treeSpec, effectiveTextures(), {
     leafTextureOverride: Boolean((leafSource && leafSource !== 'auto') || registry.isCustom('leaf')),
+    ...(vineInfo.buildOpts ?? {}),
   })
 }
 
@@ -367,6 +496,18 @@ const editor: CrownEditor | undefined = viewer ? new CrownEditor(viewer, {
   },
   skeleton: () => asset?.skeleton,
   foliageObject: () => asset?.group,
+  vineHostObject: () => spec.kind === 'vine' ? resolveStudioVineBuildOpts(spec).displayHost : undefined,
+  vineHostIndex: () => spec.kind === 'vine' ? resolveStudioVineBuildOpts(spec).buildOpts?.hostIndex : undefined,
+  resolvedVinePaths: () => asset?.group.userData.resolvedVinePaths as VinePathSpec[] | undefined,
+  setVinePaths: (paths: VinePathSpec[], final: boolean) => {
+    userDirty = true
+    const baseVine = spec.vine ?? defaultVine
+    spec = { ...spec, vine: { ...baseVine, paths } }
+    if (final) {
+      activityLog.action('编辑 3D 藤蔓路径控制点', { strands: paths.length }, 'scene')
+    }
+    scheduleBuild(final)
+  },
   setHandles: (handles, final) => {
     userDirty = true
     spec = { ...spec, handles }
@@ -533,13 +674,19 @@ function rebuild(reframe: boolean, final = true) {
   try {
     const next = buildStudioTree(spec)
     next.display(view)
-    const box = new Box3().setFromObject(next.group), size = box.getSize(new Vector3())
+    const vineInfo = resolveStudioVineBuildOpts(spec)
+    studioStageRoot.clear()
+    studioStageRoot.add(next.group)
+    if (vineInfo.displayHost) {
+      studioStageRoot.add(vineInfo.displayHost)
+    }
+    const box = new Box3().setFromObject(studioStageRoot), size = box.getSize(new Vector3())
     const height = box.max.y * 1.03 + .05
     const span = 2 * Math.max(Math.abs(box.min.x), Math.abs(box.max.x), Math.abs(box.min.z), Math.abs(box.max.z), size.x * .5) * 1.3
     const aspect = viewer.host.clientWidth / Math.max(1, viewer.host.clientHeight)
     if (reframe || !frameHeight) frameHeight = Math.max(height * 1.05, (span + height * .12) / Math.max(.56, aspect) / 1.16)
-    viewer.showModel(next.group, frameHeight, false)
-    lotusBounds = spec.kind === 'lotus' ? box : undefined
+    viewer.showModel(studioStageRoot, frameHeight, false)
+    lotusBounds = spec.kind === 'lotus' || spec.kind === 'underwater' ? box : undefined
     if (reframe) {
       viewer.frame(camera, undefined, lotusBounds)
       syncCameraButtons()
@@ -547,17 +694,19 @@ function rebuild(reframe: boolean, final = true) {
     asset?.dispose()
     asset = next
     buildCount++
+    syncVineHostUi()
     for (const [key, value] of Object.entries(asset.stats)) {
       const el = document.getElementById('stat-' + key)
       if (el) el.textContent = fmt.format(value)
     }
-    byId('label-branches').textContent = spec.kind === 'flowerbed' || spec.kind === 'botanical' ? '茎/叶柄' : spec.kind === 'lotus' ? '荷茎' : spec.kind === 'bamboo' ? '竹竿/枝' : '枝条'
+    byId('label-branches').textContent = spec.kind === 'flowerbed' || spec.kind === 'botanical' ? '茎/叶柄' : spec.kind === 'lotus' ? '荷茎' : spec.kind === 'bamboo' ? '竹竿/枝' : spec.kind === 'underwater' ? '主株/管枝' : spec.kind === 'vine' ? '藤蔓主茎' : '枝条'
     byId('label-twigs').textContent = spec.kind === 'broadleaf' ? '细枝' : '—'
-    byId('label-leaves').textContent = ({ broadleaf: '叶片卡', conifer: '针叶片', palm: '棕榈叶', bamboo: '竹叶卡', lotus: '荷叶', grass: '草叶', fern: '蕨叶', flowerbed: '花朵', botanical: '独立叶片' } as const)[spec.kind]
+    byId('label-leaves').textContent = ({ broadleaf: '叶片卡', conifer: '针叶片', palm: '棕榈叶', bamboo: '竹叶卡', lotus: '荷叶', grass: '草叶', fern: '蕨叶', flowerbed: '花朵', botanical: '独立叶片', underwater: '梢端/海草', vine: '藤叶' } as const)[spec.kind]
     if (spec.kind !== 'broadleaf') byId('stat-twigs').textContent = '—'
     updateOptStatus(asset.stats.triangles, !final)
     viewer.refreshShadows()
     editor?.refresh()
+    editUi?.sync()
     if (final && presetLibrary?.isOpen() && !presetLibrary.isPreviewing()) {
       presetLibrary.refreshCapture(false)
     }
@@ -707,6 +856,16 @@ const applyStudioParam = (path: string, value: unknown, final: boolean) => {
       asset?.applyLiveParam('trunk.barkTint', spec)
       panel.sync()
     }
+  } else if (path === 'vine.hostKind' || path === 'vine.hostSeed') {
+    vineHostState.errorBanner = undefined
+    spec = setPath(spec, path, value)
+    if (spec.vine && (spec.vine.paths.length === 0 || spec.vine.paths.every(p => p.autoGenerated))) {
+      spec = { ...spec, vine: { ...spec.vine, paths: [] } }
+    }
+    if (path === 'vine.hostKind' && value === 'custom-glb' && !vineHostState.customIndex) {
+      message('请点击「导入宿主 GLB/glTF」选择自定义 3D 模型文件')
+    }
+    syncVineHostUi()
   } else {
     spec = setPath(spec, path, value)
   }
@@ -733,6 +892,90 @@ const applyStudioParam = (path: string, value: unknown, final: boolean) => {
 }
 const panel = bindPanel(byId('panel'), () => spec, applyStudioParam)
 
+async function importStudioGlbHost(buf: ArrayBuffer, filename: string): Promise<ImportedGlbHostResult> {
+  const res = await parseHostGlbArrayBuffer(buf, filename, { targetHeight: 2.8 })
+  if (vineHostState.customResult) {
+    studioStageRoot.remove(vineHostState.customResult.group)
+    disposeObjectResources(vineHostState.customResult.group)
+  }
+  const index = buildHostMeshIndexFromObject(res.group, new Matrix4(), { roleFilter: 'all' })
+  vineHostState.customFilename = filename
+  vineHostState.customResult = res
+  vineHostState.customIndex = index
+  vineHostState.errorBanner = undefined
+
+  paramHistory.push(spec)
+  editor?.clearUndo()
+  if (editor) {
+    editor.selectedVineStrandId = undefined
+    editor.selectedVinePointIdx = undefined
+  }
+  userDirty = true
+  const baseVine = spec.vine ?? defaultVine
+  spec = {
+    ...spec,
+    kind: 'vine',
+    vine: { ...baseVine, hostKind: 'custom-glb', paths: [] },
+  }
+  panel.sync()
+  rebuild(true)
+  activityLog.action(`导入藤蔓宿主「${filename}」`, {
+    filename,
+    meshes: res.meshCount,
+    triangles: res.triangleCount,
+    warnings: res.warnings.length,
+  }, 'scene')
+  const warnText = res.warnings.length ? `（提示：${res.warnings[0]}）` : ''
+  message(`已载入宿主「${filename}」（${fmt.format(res.triangleCount)} 面）并自动生成攀爬藤蔓${warnText}`)
+  return res
+}
+
+const vineHostFileEl = document.getElementById('vine-host-file') as HTMLInputElement | null
+const vineHostImportBtn = document.getElementById('vine-host-import') as HTMLButtonElement | null
+const vinePathsResetBtn = document.getElementById('vine-paths-reset') as HTMLButtonElement | null
+const vineExportHostCb = document.getElementById('vine-export-host') as HTMLInputElement | null
+
+if (vineHostImportBtn && vineHostFileEl) {
+  vineHostImportBtn.onclick = () => vineHostFileEl.click()
+  vineHostFileEl.onchange = async () => {
+    const file = vineHostFileEl.files?.[0]
+    if (!file) return
+    try {
+      const buf = await file.arrayBuffer()
+      await importStudioGlbHost(buf, file.name)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      vineHostState.errorBanner = msg
+      syncVineHostUi()
+      message(msg, true)
+    } finally {
+      vineHostFileEl.value = ''
+    }
+  }
+}
+
+if (vinePathsResetBtn) {
+  vinePathsResetBtn.onclick = () => {
+    if (spec.kind !== 'vine') return
+    paramHistory.push(spec)
+    editor?.clearUndo()
+    if (editor) {
+      editor.selectedVineStrandId = undefined
+      editor.selectedVinePointIdx = undefined
+    }
+    userDirty = true
+    spec = { ...spec, vine: { ...(spec.vine ?? defaultVine), paths: [] } }
+    rebuild(false)
+    message('已按当前宿主重新生成藤蔓路径')
+  }
+}
+
+if (vineExportHostCb) {
+  vineExportHostCb.onchange = () => {
+    vineHostState.includeHostInExport = vineExportHostCb.checked
+  }
+}
+
 for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-lod]')) btn.onclick = () => {
   paramHistory.push(spec)
   userDirty = true
@@ -744,7 +987,7 @@ byId('opt-solve').onclick = () => {
   paramHistory.push(spec)
   userDirty = true
   const goal = Math.max(200, Math.round(byId<HTMLInputElement>('opt-target').valueAsNumber || spec.optimize.targetTriangles || 3000))
-  const res = solveForTriangleBudget(spec, effectiveTextures(), goal)
+  const res = solveForTriangleBudget(spec, effectiveTextures(), goal, resolveStudioVineBuildOpts(spec).buildOpts)
   spec = { ...spec, optimize: res.optimize }
   panel.sync()
   if (!remeshOptimizeOnly(true)) rebuild(false)
@@ -788,6 +1031,7 @@ function syncDefaultOverrideUi() {
 
 function applyBuiltInPresetState(id: PresetId, override: TreeDefaultOverride | undefined, reframe = true): Promise<void> {
   const seq = ++presetApplySeq
+  vineHostState.errorBanner = undefined
   editor?.clearUndo()
   paramHistory.clear()
   lastAppliedOverrideSnap = override ? JSON.stringify(override) : ''
@@ -905,8 +1149,13 @@ byId<HTMLSelectElement>('preset').onchange = () => {
   editor && (editor.selectedId = undefined, editor.selectedBranchId = undefined)
   editUi?.showSelectedHandle(undefined)
   userDirty = false
-  void applyBuiltInPresetState(presetId, treeDefaults.get(presetId), true)
-  if (presetLibrary?.isOpen() && !presetLibrary.isPreviewing()) presetLibrary.refreshCapture(true)
+  const applyPromise = applyBuiltInPresetState(presetId, treeDefaults.get(presetId), true)
+  const expectedSeq = presetApplySeq
+  void applyPromise.then(() => {
+    if (expectedSeq === presetApplySeq && !activeCustomId && presetLibrary?.isOpen() && !presetLibrary.isPreviewing()) {
+      presetLibrary.refreshCapture(true)
+    }
+  }).catch(err => message(err, true))
 }
 byId<HTMLInputElement>('seed').onchange = () => {
   paramHistory.push(spec)
@@ -1179,27 +1428,110 @@ byId('png-alpha').onclick = () => {
   fetch(dataUrl).then(r => r.blob()).then(b => save(b, fname)).catch(() => download(dataUrl, fname))
 }
 const glb = byId<HTMLButtonElement>('glb')
+const getExportRoot = () => {
+  if (spec.kind === 'vine' && vineHostState.includeHostInExport) {
+    return studioStageRoot
+  }
+  return asset?.group
+}
 bindGlbExportPopover({
   triggerButton: glb,
-  getRoot: () => asset?.group,
-  exportBlob: opts => asset!.exportGlb(opts),
+  getRoot: getExportRoot,
+  exportBlob: opts => exportGlb(getExportRoot()!, opts),
   exportLodGlb: async (lodLevel, opts) => {
     const preset = lodPresets[lodLevel] ?? lodPresets[0]
     const lodSpec = { ...spec, optimize: optimizeAt(preset.level, spec.optimize.targetTriangles) }
     const clone = asset ? asset.buildLodClone(lodSpec) : buildStudioTree(lodSpec)
+    const displayHost = spec.kind === 'vine' && vineHostState.includeHostInExport
+      ? resolveStudioVineBuildOpts(lodSpec).displayHost
+      : undefined
     try {
+      if (displayHost) {
+        const exportWrap = new Group()
+        exportWrap.name = clone.group.name
+        exportWrap.userData = clone.group.userData
+        exportWrap.add(clone.group)
+        exportWrap.add(displayHost)
+        try {
+          return await exportGlb(exportWrap, opts)
+        } finally {
+          studioStageRoot.add(displayHost)
+        }
+      }
       return await exportGlb(clone.group, opts)
     } finally {
       clone.dispose()
     }
   },
   getFilename: opts => `${fileName()}${opts.mode === 'merged' ? '-merged' : ''}.glb`,
+  getLightingPreset: () => lighting,
   saveBlob: save,
   message,
 })
 
 // ---- saved preset library (real-time 3D preview & local persistence) -------
 const presetStore = createPresetStore()
+let activeEcoFilter: 'all' | EcologicalCategory = 'all'
+
+function applyEcoFilterToPresetSelect() {
+  const sel = byId<HTMLSelectElement>('preset')
+  const customList = presetStore.list<TreeSpec>('tree')
+  const counts: Record<'all' | EcologicalCategory, number> = {
+    all: presetIds.length + customList.length,
+    forest: 0,
+    terrestrial: 0,
+    aquatic: 0,
+    vine: 0,
+  }
+  for (const id of presetIds) counts[classifyPresetId(id)]++
+  for (const item of customList) {
+    const eco = inferSavedPresetEcoCategory(item)
+    if (eco !== 'rock') counts[eco]++
+  }
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('#eco-filter-bar [data-eco-filter]')) {
+    const key = (btn.dataset.ecoFilter as 'all' | EcologicalCategory) || 'all'
+    btn.setAttribute('aria-pressed', String(key === activeEcoFilter))
+    const cntEl = btn.querySelector<HTMLElement>('.eco-pill-cnt')
+    if (cntEl) cntEl.textContent = String(counts[key] ?? 0)
+  }
+
+  let totalVisible = 0
+  for (const grp of sel.querySelectorAll<HTMLOptGroupElement>('optgroup')) {
+    let grpVisible = 0
+    for (const opt of grp.querySelectorAll<HTMLOptionElement>('option')) {
+      const eco = opt.dataset.eco
+      const match = activeEcoFilter === 'all' || eco === activeEcoFilter
+      opt.hidden = !match
+      opt.disabled = !match
+      if (match) {
+        grpVisible++
+        totalVisible++
+      }
+    }
+    grp.hidden = grpVisible === 0
+  }
+
+  const hintEl = document.getElementById('eco-empty-hint')
+  if (hintEl) {
+    if (totalVisible === 0 && activeEcoFilter !== 'all') {
+      hintEl.hidden = false
+      hintEl.textContent = `「${ecologicalMeta[activeEcoFilter].label}」分类暂无可用预设（当前植物保持不变）。`
+    } else {
+      hintEl.hidden = true
+      hintEl.textContent = ''
+    }
+  }
+
+  const want = activeCustomId ? `custom:${activeCustomId}` : presetId
+  if ([...sel.options].some(o => o.value === want)) sel.value = want
+}
+
+for (const btn of document.querySelectorAll<HTMLButtonElement>('#eco-filter-bar [data-eco-filter]')) {
+  btn.onclick = () => {
+    activeEcoFilter = (btn.dataset.ecoFilter as 'all' | EcologicalCategory) || 'all'
+    applyEcoFilterToPresetSelect()
+  }
+}
 
 function syncCustomPresetOptions() {
   const sel = byId<HTMLSelectElement>('preset')
@@ -1212,6 +1544,7 @@ function syncCustomPresetOptions() {
       activeCustomId = undefined
       sel.value = presetId
     }
+    applyEcoFilterToPresetSelect()
     return
   }
   if (!group) {
@@ -1225,6 +1558,7 @@ function syncCustomPresetOptions() {
     const opt = document.createElement('option')
     opt.value = `custom:${item.id}`
     opt.textContent = `★ ${item.name}`
+    opt.dataset.eco = inferSavedPresetEcoCategory(item)
     group.append(opt)
   }
   if (activeCustomId && list.some(x => x.id === activeCustomId)) {
@@ -1233,11 +1567,56 @@ function syncCustomPresetOptions() {
     if (activeCustomId) activeCustomId = undefined
     sel.value = presetId
   }
+  applyEcoFilterToPresetSelect()
+}
+
+const treeBuiltInShowcases: ShowcaseOption<TreeSpec>[] = presetIds.map(id => ({
+  id,
+  name: presets[id].name,
+  subtitle: `${kindLabels[presets[id].kind]} · ${treeDefaults.has(id) ? '已改默认' : '出厂默认'}`,
+  tag: kindLabels[presets[id].kind],
+  lighting: treeDefaults.get(id)?.lighting ?? defaultLightingForPreset(id),
+  thumbnail: '',
+  ecoCategory: classifyPresetId(id),
+  build: () => deepClone(treeDefaults.get(id)?.spec ?? presetSpec(id)),
+}))
+
+function syncTreeShowcaseMeta() {
+  for (const sc of treeBuiltInShowcases) {
+    const id = sc.id as PresetId
+    const over = treeDefaults.get(id)
+    sc.subtitle = `${kindLabels[presets[id].kind]} · ${over ? '已改默认' : '出厂默认'}`
+    sc.lighting = over?.lighting ?? defaultLightingForPreset(id)
+  }
 }
 
 const presetLibrary = mountPresetLibrary<TreeSpec, { spec: TreeSpec; lighting: LightingPreset; presetId: PresetId; activeCustomId?: string; frameHeight: number; customTextures?: SavedTextureMap }>({
   scope: 'tree',
   store: presetStore,
+  ecoFilters: true,
+  showcasesTabLabel: '🌿 内置预设',
+  mineTabLabel: '★ 我的预设',
+  showcases: treeBuiltInShowcases,
+  applyShowcase: sc => {
+    const id = sc.id as PresetId
+    if (!(presetIds as readonly string[]).includes(id)) return
+    if (sceneEditAppearance.leafTexture) {
+      sceneEditAppearance.leafTexture = undefined
+      syncSceneEditAppearanceUi()
+    }
+    activeCustomId = undefined
+    presetId = id
+    const url = new URL(location.href)
+    url.searchParams.set('preset', presetId)
+    history.replaceState(null, '', url)
+    byId<HTMLSelectElement>('preset').value = presetId
+    editor?.clearUndo()
+    paramHistory.clear()
+    editor && (editor.selectedId = undefined, editor.selectedBranchId = undefined, editor.selectedLeafClumpId = undefined)
+    editUi?.showSelectedHandle(undefined)
+    userDirty = false
+    return applyBuiltInPresetState(presetId, treeDefaults.get(presetId), true)
+  },
   capture: () => {
     const capturedTex = captureCustomRegistryTextures(registry)
     return {
@@ -1248,6 +1627,7 @@ const presetLibrary = mountPresetLibrary<TreeSpec, { spec: TreeSpec; lighting: L
       lighting,
       thumbnail: captureViewportThumbnail(viewer, [editor?.group]),
       payload: spec,
+      ecoCategory: inferTreeEcoCategory(spec, userDirty ? undefined : presetId),
       ...(Object.keys(capturedTex).length ? { textures: capturedTex } : {}),
     }
   },
@@ -1360,7 +1740,11 @@ const presetLibrary = mountPresetLibrary<TreeSpec, { spec: TreeSpec; lighting: L
 presetStore.subscribe(syncCustomPresetOptions)
 void presetStore.ready().then(syncCustomPresetOptions)
 syncCustomPresetOptions()
-treeDefaults.subscribe(syncDefaultOverrideUi)
+treeDefaults.subscribe(() => {
+  syncDefaultOverrideUi()
+  syncTreeShowcaseMeta()
+  presetLibrary.refreshShowcases()
+})
 const bootSyncPromise = treeDefaults.ready().then(async () => {
   if (sceneEditParam) {
     await lastTextureApplyPromise
@@ -1554,6 +1938,7 @@ window.addEventListener('keydown', ev => {
       message('已撤销参数修改')
     }
   } else if (k === 'y' || (k === 'z' && ev.shiftKey)) {
+    if (editor?.enabled && editor.canRedo()) return
     const next = paramHistory.redo(spec)
     if (next) {
       ev.preventDefault()
@@ -1583,6 +1968,11 @@ function syncSceneEditAppearanceUi() {
 byId<HTMLSelectElement>('se-bark-select').onchange = ev => {
   if (!activeSceneEdit) return
   paramHistory.push(spec)
+  editor?.clearUndo()
+  if (editor) {
+    editor.selectedVineStrandId = undefined
+    editor.selectedVinePointIdx = undefined
+  }
   userDirty = true
   if (registry.isCustom('bark')) registry.resetDefault('bark')
   const val = (ev.target as HTMLSelectElement).value as BarkStyle
@@ -1812,7 +2202,7 @@ Object.assign(window, {
   ),
   presets: {
     store: presetStore,
-    open: (focus?: boolean) => presetLibrary.open(focus),
+    open: (focus?: boolean, tab?: PresetLibraryTab) => presetLibrary.open(focus, tab),
     close: () => presetLibrary.close(),
     list: () => presetStore.list<TreeSpec>('tree'),
     saveDefault: () => saveCurrentAsDefaultPreset(),
@@ -1870,7 +2260,8 @@ Object.assign(window, {
     for (const b of document.querySelectorAll<HTMLButtonElement>('[data-camera]')) b.setAttribute('aria-pressed', String(b.dataset.camera === cam))
     viewer?.frame(cam)
   },
-  listPresets: () => presetIds.map(id => ({ id, name: presets[id].name, kind: presets[id].kind })),
+  listPresets: () => presetIds.map(id => ({ id, name: presets[id].name, kind: presets[id].kind, ecoCategory: classifyPresetId(id) })),
+  inferPresetEcoCategory: (p: SavedPreset) => inferSavedPresetEcoCategory(p),
   loadPreset: (id: PresetId, seed?: number) => {
     if (!(presetIds as readonly string[]).includes(id)) throw new Error('未知预设 ID: ' + id)
     activeCustomId = undefined
@@ -1878,17 +2269,47 @@ Object.assign(window, {
     presetId = id
     byId<HTMLSelectElement>('preset').value = id
     userDirty = true
-    applySpec(withDefaultHandles(presetSpec(id, seed)), true)
+    vineHostState.errorBanner = undefined
+    const nextSpec = withDefaultHandles(presetSpec(id, seed))
+    camera = defaultCameraForPlant(nextSpec)
+    applySpec(nextSpec, true)
   },
   setParam: (path: string, value: unknown) => {
     applyStudioParam(path, value, true)
     panel.sync()
-    rebuild(false)
+    if (pending || woodPending) {
+      cancelAnimationFrame(frame)
+      cancelAnimationFrame(woodFrame)
+      rebuild(false)
+    } else if (!asset?.applyLiveParam(path, spec)) {
+      rebuild(false)
+    }
+  },
+  importVineHostGlb: async (buffer: ArrayBuffer | Uint8Array, filename: string) => {
+    const ab = buffer instanceof Uint8Array
+      ? buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength) as ArrayBuffer
+      : buffer
+    const res = await importStudioGlbHost(ab, filename)
+    return { filename, meshCount: res.meshCount, triangleCount: res.triangleCount, warnings: res.warnings }
+  },
+  setVineIncludeHostExport: (on: boolean) => {
+    vineHostState.includeHostInExport = Boolean(on)
+    syncVineHostUi()
+  },
+  get vineHost() {
+    const info = resolveStudioVineBuildOpts(spec)
+    return {
+      hostKind: spec.vine?.hostKind,
+      customFilename: vineHostState.customFilename,
+      hasCustomHost: Boolean(vineHostState.customIndex),
+      includeHostInExport: vineHostState.includeHostInExport,
+      statusText: info.statusText,
+    }
   },
   setLod: (opts: { level?: number; targetTriangles?: number }) => {
     userDirty = true
     if (typeof opts.targetTriangles === 'number' && opts.targetTriangles > 0) {
-      const solved = solveForTriangleBudget(spec, effectiveTextures(), opts.targetTriangles)
+      const solved = solveForTriangleBudget(spec, effectiveTextures(), opts.targetTriangles, resolveStudioVineBuildOpts(spec).buildOpts)
       spec = { ...spec, optimize: solved.optimize }
       panel.sync()
       if (!remeshOptimizeOnly(true)) rebuild(false)
@@ -1903,8 +2324,9 @@ Object.assign(window, {
   snapshotCanvas: (opts?: { transparent?: boolean }) => captureStudioPng(Boolean(opts?.transparent)),
   snapshotTransparentCanvas: () => captureStudioPng(true),
   exportGlbBase64: async (opts?: Parameters<NonNullable<typeof asset>['exportGlb']>[0]) => {
-    if (!asset) throw new Error('当前没有可导出的树木模型')
-    const blob = await asset.exportGlb(opts)
+    const root = getExportRoot()
+    if (!root) throw new Error('当前没有可导出的树木模型')
+    const blob = await exportGlb(root, opts)
     const base64 = await blobToBase64(blob)
     return {
       base64,

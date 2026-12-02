@@ -321,7 +321,9 @@ async function runMainThreadFallback(
   })
   if (req.stage === 'preview') {
     const tBuf0 = performance.now()
-    const creaseDeg = (req.sculpt.bevelScale ?? 1.0) <= 0.02 ? 18 : 24
+    const creaseDeg = req.preset === 'limestone-pebble-c2'
+      ? ((req.sculpt.bevelScale ?? 1.0) <= 0.02 ? 20 : 32)
+      : ((req.sculpt.bevelScale ?? 1.0) <= 0.02 ? 18 : 24)
     const bufs = buildCreasePreviewBuffers(c2.positions, c2.indices, creaseDeg)
     const previewBufMs = Math.round((performance.now() - tBuf0) * 10) / 10
     const previewMs = Math.round((performance.now() - t0) * 10) / 10
@@ -346,20 +348,29 @@ async function runMainThreadFallback(
   }
   const bakeSize = req.bake?.size ?? 512
   const isMossyTerrace = req.preset === 'terraced-moss-bluff-c2'
+  const isLimestone = req.preset === 'limestone-pebble-c2'
+  const isTerracotta = req.preset === 'terracotta-monolith-c2'
   const mode = req.bake?.mode ?? 'shallow-detail'
   let externalPbr: ExternalPbrLayers | undefined
-  if (mode === 'photocraft-pbr') {
+  if (mode === 'photocraft-pbr' && !isLimestone && !isTerracotta) {
     externalPbr = customExternalPbr ?? await loadDefaultPhotoCraftPbrLayers()
   }
-  const uv = unwrapPolyCsgUvCharts(c2, { atlasSize: bakeSize, gutterPx: isMossyTerrace ? 6 : 10 })
+  const uv = unwrapPolyCsgUvCharts(c2, {
+    atlasSize: bakeSize,
+    gutterPx: (isMossyTerrace || isLimestone || isTerracotta) ? 6 : 10,
+    ...(isLimestone ? { mergeCreaseDeg: 42, shadingCreaseDeg: 32 } : {}),
+  })
+  const defaultHex = isLimestone ? '#f4f1e6' : isTerracotta ? '#ad6640' : isMossyTerrace ? '#cfa87d' : '#caa57c'
+  const defaultSeed = isLimestone ? 6204 : isTerracotta ? 8420 : isMossyTerrace ? 7301 : 5104
   const baked = bakePolyCsgPbr(c2, uv, {
     size: bakeSize,
     mode,
-    baseColorHex: req.bake?.baseColorHex ?? (isMossyTerrace ? '#cfa87d' : '#caa57c'),
-    dilationPasses: req.bake?.dilationPasses ?? (isMossyTerrace ? 8 : 14),
-    aoRays: req.bake?.aoRays ?? (isMossyTerrace ? 10 : 16),
-    seed: Math.round(req.sculpt.seed ?? (isMossyTerrace ? 7301 : 5104)),
+    baseColorHex: req.bake?.baseColorHex ?? defaultHex,
+    dilationPasses: req.bake?.dilationPasses ?? ((isMossyTerrace || isLimestone || isTerracotta) ? 8 : 14),
+    aoRays: req.bake?.aoRays ?? ((isMossyTerrace || isLimestone || isTerracotta) ? 10 : 16),
+    seed: Math.round(req.sculpt.seed ?? defaultSeed),
     strataStrength: req.bake?.strataStrength ?? 1.0,
+    surfaceStyle: isLimestone ? 'soft-limestone' : isTerracotta ? 'terracotta-monolith' : 'default',
     ...(isMossyTerrace ? { mossTop: true, mossColorHex: '#68a624' } : {}),
     ...(externalPbr ? { externalPbr } : {}),
   })

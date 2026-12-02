@@ -3,8 +3,12 @@ import '../style.css'
 import '../studio/studio.css'
 import '../studio/presets.css'
 import './assembly.css'
-import { Box3 } from 'three'
+import { Box3, Euler, MathUtils, Matrix4, Mesh, Quaternion, Vector3, type Object3D } from 'three'
 import type { AiSceneSpec } from '../ai/scene'
+import {
+  CLAY_PRESETS, defaultClaySpec, getClayPreset, isClayArchetype, parseClaySpec,
+  type ClayArchetype, type ClayAssetSpec, type ClayCategory,
+} from '../clay/spec'
 import { exportGlb } from '../export-glb'
 import { parseRockSpec, rockPresetIds, rockPresets, rockPresetSpec, type RockPresetId, type RockSpec } from '../rock/spec'
 import type { PolyCsgPresetId } from '../rock-v2/poly-csg'
@@ -17,11 +21,20 @@ import { bindGlbExportPopover } from '../studio/glb-export-ui'
 import { createPresetStore, type SavedPreset } from '../studio/preset-store'
 import { parseSavedTextureMap, type SavedTextureMap } from '../studio/texture-serialize'
 import { createTextureRegistry } from '../studio/texture-slots'
-import { parseTreeSpec, presetIds, presets, presetSpec, type PresetId, type TreeSpec } from '../tree/spec'
+import { defaultVine, parseTreeSpec, presetIds, presets, presetSpec, type PresetId, type TreeSpec, type VinePathSpec, type XYZ } from '../tree/spec'
+import { buildHostMeshIndexFromObject } from '../tree/vine-host'
+import { parseHostGlbArrayBuffer } from '../tree/vine-host-import'
+import {
+  addVineStrand, cloneVinePaths, deleteVineControlPoint, insertVineControlPoint,
+  materializeVinePaths, removeVineStrand, updateVineControlPoint,
+} from '../tree/vine-path-edit'
 import {
   applyItemTransform, buildAssemblyItem,
   type AssemblySharedTextures, type BuiltAssemblyInstance,
 } from './builder'
+import {
+  exportGlbHostBase64, importGlbHostBase64, MAX_GLB_HOST_BYTES, putGlbHostBinary,
+} from './glb-host-store'
 import { buildAssemblyGround, type BuiltGround } from './ground'
 import {
   defaultGrassBrushOptions, GRASS_SPECIES_LIST, PaintedGrassLayer, syncGrassRvtUniforms,
@@ -30,19 +43,25 @@ import {
 import { createRefCompareController, type RefCompareController } from './ref-compare-ui'
 import {
   builtInAssemblyCases, curatedAssemblyAssets, getBuiltInAssemblyCase,
+  type BuiltInAssemblyCase, type CuratedAssetTemplate,
 } from './showcases'
 import {
+  assemblyEcoFilters, classifyPresetId, ecologicalMeta, getEcoFilterIcon, getEcoFilterLabel,
+  inferAssemblyCaseEcoCategories, inferAssemblyItemEcoCategory, inferSavedPresetEcoCategory,
+  inferTreeEcoCategory, isValidEcoCategory, type AssemblyEcoFilter,
+} from '../ecology'
+import {
   backdropMeta, blankAssemblyScene, categoryIcons, categoryLabels, cloneJson,
-  createAiItem, createRockC2Item, createRockItem, createTreeItem,
-  defaultGrassRvtSpec, defaultPolyCRockSpec, detectImportedAssetJson,
+  createAiItem, createClayItem, createGlbHostItem, createRockC2Item, createRockItem, createTreeItem, createWallHostItem,
+  defaultGrassRvtSpec, defaultPolyCRockSpec, defaultWallHostSpec, detectImportedAssetJson,
   inferCategoryFromTree, makeItemId, parseAssemblyScene, parsePolyCRockSpec,
   polyCRockPresetIds, polyCRockPresets,
   type AssemblyBarkStyle, type AssemblyCameraPreset, type AssemblyItem,
   type AssemblyReferenceSpec, type AssemblySceneSpec, type BackdropTheme,
-  type GrassRvtMode, type GrassRvtSpec, type GrassSpeciesId, type GroundStyle,
-  type PathLayout, type PolyCRockSpec, type RefCompareMode,
+  type GlbHostSpec, type GrassRvtMode, type GrassRvtSpec, type GrassSpeciesId, type GroundStyle,
+  type PathLayout, type PolyCRockSpec, type RefCompareMode, type WallHostSpec,
 } from './spec'
-import { createAssemblySceneStore } from './store'
+import { createAssemblySceneStore, type SavedAssemblyScene } from './store'
 import {
   clearSceneEditSession, createSceneEditSessionAsync, loadSceneEditSessionAsync,
   subscribeSceneEditUpdates,
@@ -60,8 +79,44 @@ const esc = (s: string) => s
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 
-type PaletteTab = 'mine' | 'featured' | 'trees' | 'plants' | 'rocks'
+type PaletteTab = 'mine' | 'featured' | 'trees' | 'plants' | 'rocks' | 'clay'
 type CasesTab = 'builtin' | 'mine'
+
+const CLAY_CATEGORY_GROUPS: readonly { id: ClayCategory; label: string; icon: string }[] = [
+  { id: 'tree', label: '粘土乔木', icon: '🌳' },
+  { id: 'shrub', label: '粘土灌木', icon: '🌿' },
+  { id: 'plant', label: '粘土草蕨', icon: '🌱' },
+  { id: 'prop', label: '粘土小品', icon: '🍄' },
+  { id: 'diorama', label: '粘土微缩展示台', icon: '🏞' },
+]
+
+function clayPresetIcon(id: ClayArchetype, cat: ClayCategory): string {
+  if (id === 'clay-pine' || id === 'clay-cypress') return '🌲'
+  if (id === 'clay-autumn-tree') return '🍁'
+  if (id === 'clay-pebbles' || id === 'clay-moss-mound') return '🪨'
+  if (id === 'clay-stump' || id === 'clay-log' || id === 'clay-log-pile') return '🪵'
+  if (id === 'clay-mushrooms') return '🍄'
+  if (cat === 'tree') return '🌳'
+  if (cat === 'shrub') return '🌿'
+  if (cat === 'plant') return '🌱'
+  if (cat === 'diorama') return '🏞'
+  return '🍄'
+}
+
+function inferClayEcoCategory(id: ClayArchetype): Exclude<AssemblyEcoFilter, 'all'> {
+  const meta = getClayPreset(id)
+  if (meta.category === 'tree' || meta.category === 'diorama') return 'forest'
+  if (id === 'clay-pebbles') return 'rock'
+  return 'terrestrial'
+}
+
+const clayArchetypeOptionsHtml = CLAY_CATEGORY_GROUPS.map(grp => {
+  const items = CLAY_PRESETS.filter(p => p.category === grp.id)
+  if (!items.length) return ''
+  return `<optgroup label="${esc(`${grp.icon} ${grp.label} (${items.length})`)}">${items
+    .map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`)
+    .join('')}</optgroup>`
+}).join('')
 
 const cameraLabels: Record<AssemblyCameraPreset, string> = {
   illustration: '插画视角',
@@ -83,6 +138,8 @@ byId('app').innerHTML = `
     <a class="b-link" href="./broadleaf.html" title="返回程序化树木工作台">← 树木工作台</a>
     <a class="b-link" href="./ai.html" title="前往 AI 模式">✦ AI 模式</a>
     <a class="b-link" href="./rock.html" title="前往风格化石头工作台">◈ 石头工作台</a>
+    <a class="b-link" href="./clay.html" title="粘土体块植物工作台 · 哑光粘土松树、圆冠橡树与林地小品">🍄 粘土植物</a>
+    <a class="b-link" href="./sketch.html" title="3D 画线造树工作台 · 3D 视口磁吸画线一键生成树木">✏️ 画线造树</a>
     <button id="as-tree-lib-btn" class="pl-open-btn" title="同步并查看树木工作台资产库（我的预设 + 已改默认预设）">🌳 树木资产库<span class="pl-badge" id="as-tree-lib-badge">0</span></button>
     <button id="as-cases-btn" class="pl-showcase-btn" title="打开参考案例与我保存的组装场景">✿ 场景案例<span class="pl-badge" id="as-cases-badge">${builtInAssemblyCases.length}</span></button>
     <button id="as-save-btn" class="pl-save-btn" title="带 3D 封面保存当前组装场景为案例">★ 保存场景</button>
@@ -102,22 +159,30 @@ byId('app').innerHTML = `
   <aside class="panel as-panel" aria-label="资产摆放库">
     <header class="as-panel-head">
       <h2>资产摆放库</h2>
-      <button type="button" id="as-sync-lib-btn" class="as-sync-btn" title="立即从树木/石头工作台同步最新保存的预设与贴图">↻ 同步树库</button>
+      <button type="button" id="as-sync-lib-btn" class="as-sync-btn" title="立即从树木/石头/粘土工作台同步最新保存的预设与贴图">↻ 同步树库</button>
     </header>
-    <div class="as-palette-tabs" role="tablist">
-      <button type="button" data-ptab="mine" aria-pressed="true" title="树木工作台与 AI 模式保存的「我的预设库」及已改默认预设">★ 我的库</button>
+    <div class="as-palette-tabs" role="tablist" style="grid-template-columns:repeat(3,minmax(0,1fr));gap:3px">
+      <button type="button" data-ptab="mine" aria-pressed="true" title="树木、石头、粘土与 AI 模式保存的「我的预设库」及已改默认预设">★ 我的库</button>
       <button type="button" data-ptab="featured" aria-pressed="false">✿ 精选</button>
       <button type="button" data-ptab="trees" aria-pressed="false">🌳 树木</button>
       <button type="button" data-ptab="plants" aria-pressed="false">🌿 灌花草</button>
       <button type="button" data-ptab="rocks" aria-pressed="false">🪨 石头</button>
+      <button type="button" data-ptab="clay" aria-pressed="false" title="粘土植物工作台全部 ${CLAY_PRESETS.length} 套哑光粘土乔木、灌木、草蕨、小品与微缩展示台">🍄 粘土</button>
+    </div>
+    <div class="as-eco-strip" id="as-palette-eco-filters" role="group" aria-label="生态分类筛选">
+      ${assemblyEcoFilters.map(f =>
+        `<button type="button" class="as-eco-btn" data-palette-eco="${f}" aria-pressed="${f === 'all'}">${f === 'all' ? '全部' : `${getEcoFilterIcon(f)} ${getEcoFilterLabel(f)}`}</button>`
+      ).join('')}
     </div>
     <div class="as-search-box">
-      <input type="search" id="as-palette-search" placeholder="搜索树木、花草、石头、我的预设…">
+      <input type="search" id="as-palette-search" placeholder="搜索树木、花草、石头、粘土、我的预设…">
     </div>
     <div class="as-palette-list" id="as-palette-list"></div>
     <footer class="as-palette-foot">
       <input id="as-asset-file" type="file" accept=".json,application/json" hidden>
-      <button type="button" id="as-import-asset-btn" title="导入 .json / .rock.json 单个资产并放置进场景">＋ 导入资产 JSON</button>
+      <button type="button" id="as-import-asset-btn" title="导入 .json / .rock.json 单个资产并放置进场景">＋ 导入 JSON</button>
+      <input id="as-glb-host-file" type="file" accept=".glb,.gltf,model/gltf-binary,model/gltf+json" hidden>
+      <button type="button" id="as-import-glb-host-btn" title="导入 .glb / .gltf 宿主模型用于藤蔓附着攀爬">📦 导入 GLB 宿主</button>
     </footer>
   </aside>
 
@@ -200,6 +265,7 @@ byId('app').innerHTML = `
           </div>
           <button type="button" id="as-act-edit-tree" class="as-edit-tree-btn" hidden title="跳转至树木工作台精修该植物，编辑完成后一键返回并实时更新到本场景">✎ 在树木工作台编辑（完成后实时更新）</button>
           <button type="button" id="as-act-save-preset" class="as-save-lib-btn" hidden title="将当前选中的植物连同自定义贴图保存到树木工作台共享预设库">★ 存回树木工作台预设库</button>
+          <button type="button" id="as-host-add-vine-btn" class="as-host-add-vine-btn" hidden title="为当前宿主自动附着生成一条攀爬藤蔓">🪴 为此宿主生成攀爬藤蔓</button>
           <div class="as-quick-acts">
             <button type="button" id="as-act-ground" title="底部贴齐地块表面">⬇ 贴地</button>
             <button type="button" id="as-act-reseed" title="随机种子重新生成该资产外形">🎲 换形</button>
@@ -272,6 +338,8 @@ byId('app').innerHTML = `
                 <option value="sandstone-ledge-c2">低矮横展砂岩 (C2)</option>
                 <option value="block-bluff-c2">阶梯方巨岩 (C2)</option>
                 <option value="terraced-moss-bluff-c2">17 苔藓层叠方巨岩 (C2)</option>
+                <option value="limestone-pebble-c2">乳白苔斑石灰岩 (C2)</option>
+                <option value="terracotta-monolith-c2">竖向裂隙红褐崖柱 (C2)</option>
               </select>
             </div>
             <div class="as-select-row">
@@ -309,6 +377,79 @@ byId('app').innerHTML = `
               <span>浅层理</span>
               <input type="range" id="as-rc2-strata" min="0" max="1.5" step="0.05" value="1">
               <output id="as-rc2-strata-out">1.00</output>
+            </div>
+          </div>
+          <div class="as-vec-group as-rockc2-box" id="as-clay-box" hidden>
+            <div class="as-vec-label">
+              <span>🍄 粘土资产快捷控制</span>
+            </div>
+            <div class="as-select-row">
+              <span>粘土原型</span>
+              <select id="as-clay-archetype" style="max-width:170px">
+                ${clayArchetypeOptionsHtml}
+              </select>
+            </div>
+            <div class="as-select-row">
+              <span>随机种子</span>
+              <span style="display:inline-flex;align-items:center;gap:4px">
+                <input type="number" id="as-clay-seed" min="1" max="999999" step="1" style="width:80px;padding:3px 6px;border:1px solid #cfd6c6;border-radius:6px;font-size:11.5px">
+                <button type="button" id="as-clay-reseed" class="as-mini-btn" title="随机种子重新生成粘土造型">🎲 换形</button>
+              </span>
+            </div>
+            <div class="as-range-row">
+              <span>模型尺度</span>
+              <input type="range" id="as-clay-scale" min="0.25" max="3" step="0.05" value="1">
+              <output id="as-clay-scale-out">1.00×</output>
+            </div>
+            <button type="button" id="as-act-open-clay" class="as-edit-tree-btn" style="margin-top:8px;margin-bottom:0" title="在粘土植物工作台打开当前原型进行精细造型编辑">✎ 在粘土工作台打开</button>
+          </div>
+          <div class="as-vine-box" id="as-vine-box" hidden>
+            <div class="as-vec-label">
+              <span>🪴 藤蔓宿主与路径控制</span>
+            </div>
+            <div class="as-select-row">
+              <span>攀爬宿主</span>
+              <select id="as-vine-host-select"></select>
+            </div>
+            <button type="button" id="as-vine-edit-toggle" class="as-vine-edit-btn" aria-pressed="false" title="在 3D 视口内添加/拖拽/删除藤蔓控制点（快捷键 V）">🌿 编辑 3D 藤蔓路径 (V)</button>
+            <div class="as-vine-edit-panel" id="as-vine-edit-controls" hidden>
+              <div class="as-vine-edit-status" id="as-vine-edit-status">藤蔓 1/1 · 点 1/1</div>
+              <div class="as-vine-tool-row">
+                <button type="button" data-vine-tool="select" aria-pressed="true">✥ 选点/拖拽</button>
+                <button type="button" data-vine-tool="add" id="as-vine-add-pt" aria-pressed="false">＋ 添加控制点</button>
+                <button type="button" data-vine-tool="delete" id="as-vine-del-pt">✕ 删点</button>
+              </div>
+              <div class="as-vine-tool-row">
+                <button type="button" id="as-vine-prev">◀</button>
+                <button type="button" id="as-vine-next">▶</button>
+                <button type="button" id="as-vine-add-strand">＋ 新藤蔓</button>
+                <button type="button" id="as-vine-del-strand">删此藤</button>
+                <button type="button" id="as-vine-reset-paths">↺ 重置</button>
+              </div>
+            </div>
+            <div class="as-range-row">
+              <span>树叶稀疏</span>
+              <input type="range" id="as-vine-sparsity" min="0" max="1" step="0.01" value="0.08">
+              <output id="as-vine-sparsity-out">0.08</output>
+            </div>
+            <div class="as-range-row">
+              <span>缠绕紧度</span>
+              <input type="range" id="as-vine-wrap" min="0" max="1" step="0.01" value="0.92">
+              <output id="as-vine-wrap-out">0.92</output>
+            </div>
+            <div class="as-range-row">
+              <span>主茎粗细</span>
+              <input type="range" id="as-vine-radius" min="0.005" max="0.08" step="0.001" value="0.024">
+              <output id="as-vine-radius-out">0.024</output>
+            </div>
+            <div class="as-range-row">
+              <span>花朵密度</span>
+              <input type="range" id="as-vine-flower" min="0" max="1" step="0.01" value="0.12">
+              <output id="as-vine-flower-out">0.12</output>
+            </div>
+            <div class="as-select-row">
+              <span>随机种子</span>
+              <input type="number" id="as-vine-seed" min="0" max="999999" step="1" style="width:92px;padding:3px 6px;border:1px solid #cfd6c6;border-radius:6px;font-size:11.5px">
             </div>
           </div>
         </div>
@@ -564,6 +705,14 @@ byId('app').innerHTML = `
       </div>
     </div>
   </section>
+  <div class="pl-toolbar as-cases-toolbar">
+    <input id="as-cases-search" class="pl-search" type="search" placeholder="搜索参考案例、已保存场景、植物或岩石…">
+  </div>
+  <div class="as-eco-strip is-drawer" id="as-cases-eco-filters" role="group" aria-label="场景生态分类筛选">
+    ${assemblyEcoFilters.map(f =>
+      `<button type="button" class="as-eco-btn" data-case-eco="${f}" aria-pressed="${f === 'all'}">${f === 'all' ? '全部' : `${getEcoFilterIcon(f)} ${getEcoFilterLabel(f)}`}</button>`
+    ).join('')}
+  </div>
   <div class="pl-grid-wrap">
     <div class="pl-grid" id="as-cases-grid"></div>
     <div class="pl-empty" id="as-cases-empty" hidden>还没有保存的场景案例。<br>摆好树木花草石头后，点击上方「★ 保存为新案例」即可永久保存到本地。</div>
@@ -647,7 +796,11 @@ let selectedId: string | undefined
 let activeBuiltInCaseId: string | undefined
 let activeSavedSceneId: string | undefined
 let currentPaletteTab: PaletteTab = 'mine'
+let currentPaletteEco: AssemblyEcoFilter = 'all'
 let currentCasesTab: CasesTab = 'builtin'
+let currentCaseEco: AssemblyEcoFilter = 'all'
+const builtInCaseEcoCache = new Map<string, AssemblyEcoFilter[]>()
+const savedSceneEcoCache = new WeakMap<AssemblySceneSpec, AssemblyEcoFilter[]>()
 let confirmDeleteSceneId: string | undefined
 let confirmDeleteTimer: ReturnType<typeof setTimeout> | undefined
 let builtGround: BuiltGround | undefined
@@ -725,6 +878,225 @@ window.addEventListener('beforeunload', ev => {
 })
 
 // ---- Viewport Setup --------------------------------------------------------
+let vineEditItemId: string | undefined
+let vineEditStrandId: number | undefined
+let vineEditPointIdx = 0
+
+function isVineItem(item: AssemblyItem | undefined): item is AssemblyItem & { payload: TreeSpec } {
+  return Boolean(item && item.kind === 'tree' && (item.payload as TreeSpec).kind === 'vine')
+}
+
+function isEligibleVineHost(item: AssemblyItem | undefined): boolean {
+  if (!item) return false
+  if (item.kind === 'glb-host' || item.kind === 'wall-host' || item.kind === 'rock' || item.kind === 'rock-c2') return true
+  if (item.kind === 'tree' && (item.payload as TreeSpec).kind !== 'vine') return true
+  return false
+}
+
+function composeItemMatrix(item: AssemblyItem): Matrix4 {
+  const m = new Matrix4()
+  const q = new Quaternion().setFromEuler(new Euler(
+    MathUtils.degToRad(item.rotation[0]),
+    MathUtils.degToRad(item.rotation[1]),
+    MathUtils.degToRad(item.rotation[2]),
+  ))
+  m.compose(
+    new Vector3(item.position[0], item.position[1], item.position[2]),
+    q,
+    new Vector3(item.scale[0], item.scale[1], item.scale[2]),
+  )
+  return m
+}
+
+function getActiveSceneVinePaths(item: AssemblyItem): VinePathSpec[] {
+  if (!isVineItem(item)) return []
+  const explicit = item.payload.vine?.paths
+  if (explicit && explicit.length > 0) return explicit
+  const inst = instances.get(item.id)
+  const resolved = inst?.lod0Group.userData.resolvedVinePaths as VinePathSpec[] | undefined
+  return resolved ?? []
+}
+
+function ensureSceneVineSelection(paths: readonly VinePathSpec[]) {
+  if (!paths.length) {
+    vineEditStrandId = undefined
+    vineEditPointIdx = 0
+    return
+  }
+  let strand = paths.find(p => p.id === vineEditStrandId)
+  if (!strand) {
+    strand = paths[0]
+    vineEditStrandId = strand.id
+    vineEditPointIdx = 0
+  }
+  vineEditPointIdx = Math.max(0, Math.min(vineEditPointIdx, strand.controlPoints.length - 1))
+}
+
+function bakeResolvedVinePathsIfEmpty(item: AssemblyItem) {
+  if (!isVineItem(item)) return
+  const v = item.payload.vine ?? defaultVine
+  if (!v.paths || v.paths.length === 0) {
+    const inst = instances.get(item.id)
+    const resolved = inst?.lod0Group.userData.resolvedVinePaths as VinePathSpec[] | undefined
+    if (resolved && resolved.length > 0) {
+      item.payload.vine = { ...v, paths: cloneVinePaths(resolved) }
+    }
+  }
+}
+
+function syncAttachedVinesTransform(hostId: string) {
+  if (viewport?.isVineEditMode() && vineEditItemId === hostId) {
+    updateVineEditOverlayForActiveItem()
+  }
+  const host = sceneSpec.items.find(x => x.id === hostId)
+  if (!host) return
+  for (const dep of sceneSpec.items) {
+    if (dep.hostItemId !== hostId) continue
+    dep.position = [...host.position]
+    dep.rotation = [...host.rotation]
+    dep.scale = [...host.scale]
+    const depInst = instances.get(dep.id)
+    if (depInst) {
+      applyItemTransform(depInst.wrapper, dep)
+      if (viewport?.isVineEditMode() && vineEditItemId === dep.id) {
+        viewport.updateVineEditVisuals(getActiveSceneVinePaths(dep), depInst.wrapper, vineEditStrandId, vineEditPointIdx)
+      }
+    }
+  }
+}
+
+async function remountAttachedVines(hostId: string) {
+  for (const dep of sceneSpec.items) {
+    if (dep.hostItemId !== hostId) continue
+    await mountSingleItem(dep)
+    if (viewport?.isVineEditMode() && vineEditItemId === dep.id) {
+      const depInst = instances.get(dep.id)
+      const hostInst = instances.get(hostId)
+      if (depInst) {
+        const vSpec = (dep.payload as TreeSpec).vine ?? defaultVine
+        viewport.setVineEditTarget({
+          itemId: dep.id,
+          vineWrapper: depInst.wrapper,
+          hostRoot: hostInst?.lod0Group,
+          stemOffset: vSpec.stemRadius * (0.95 + vSpec.surfaceClearance),
+        })
+        viewport.updateVineEditVisuals(getActiveSceneVinePaths(dep), depInst.wrapper, vineEditStrandId, vineEditPointIdx)
+      }
+    }
+  }
+}
+
+function updateVineEditOverlayForActiveItem() {
+  if (!viewport?.isVineEditMode() || !vineEditItemId) return
+  const item = sceneSpec.items.find(x => x.id === vineEditItemId)
+  const inst = instances.get(vineEditItemId)
+  if (!item || !inst || !isVineItem(item)) {
+    setSceneVineEditMode(false)
+    return
+  }
+  const paths = getActiveSceneVinePaths(item)
+  ensureSceneVineSelection(paths)
+  viewport.updateVineEditVisuals(paths, inst.wrapper, vineEditStrandId, vineEditPointIdx)
+  syncVineControlsUi(item)
+}
+
+const pendingVineRemounts = new Map<string, { inFlight: boolean; queued?: { item: AssemblyItem; spec: TreeSpec } }>()
+
+async function remeshOrRemountSceneVine(item: AssemblyItem, nextSpec: TreeSpec) {
+  item.payload = nextSpec
+  const inst = instances.get(item.id)
+  let updated = false
+  if (inst?.updateTreeSpec) {
+    updated = inst.updateTreeSpec(nextSpec)
+  }
+  if (updated) {
+    viewport?.refreshShadows()
+    updateStatsUi()
+    updateVineEditOverlayForActiveItem()
+    return
+  }
+
+  let state = pendingVineRemounts.get(item.id)
+  if (!state) {
+    state = { inFlight: false }
+    pendingVineRemounts.set(item.id, state)
+  }
+  if (state.inFlight) {
+    state.queued = { item, spec: nextSpec }
+    return
+  }
+  state.inFlight = true
+  try {
+    let curItem = item
+    let curSpec = nextSpec
+    while (true) {
+      curItem.payload = curSpec
+      await mountSingleItem(curItem)
+      if (viewport?.isVineEditMode() && vineEditItemId === curItem.id) {
+        const freshInst = instances.get(curItem.id)
+        const hostInst = curItem.hostItemId ? instances.get(curItem.hostItemId) : undefined
+        const vSpec = curSpec.vine ?? defaultVine
+        if (freshInst) {
+          viewport.setVineEditTarget({
+            itemId: curItem.id,
+            vineWrapper: freshInst.wrapper,
+            hostRoot: hostInst?.lod0Group,
+            stemOffset: vSpec.stemRadius * (0.95 + vSpec.surfaceClearance),
+          })
+        }
+      }
+      viewport?.refreshShadows()
+      updateStatsUi()
+      updateVineEditOverlayForActiveItem()
+      if (!state.queued) break
+      curItem = state.queued.item
+      curSpec = state.queued.spec
+      state.queued = undefined
+    }
+  } finally {
+    state.inFlight = false
+    if (!state.queued) pendingVineRemounts.delete(item.id)
+  }
+}
+
+function setSceneVineEditMode(active: boolean, targetItemId?: string) {
+  if (!viewport) return
+  if (active) {
+    const id = targetItemId ?? selectedId
+    const item = id ? sceneSpec.items.find(x => x.id === id) : undefined
+    const inst = id ? instances.get(id) : undefined
+    if (!item || !inst || !isVineItem(item)) {
+      message('请先选中一个藤蔓资产再进入路径编辑模式', true)
+      return
+    }
+    if (activeBrushTool !== 'none') setActiveBrushTool('none')
+    vineEditItemId = item.id
+    const paths = getActiveSceneVinePaths(item)
+    ensureSceneVineSelection(paths)
+    const hostInst = item.hostItemId ? instances.get(item.hostItemId) : undefined
+    const vSpec = item.payload.vine ?? defaultVine
+    viewport.setVineEditMode(true, {
+      itemId: item.id,
+      vineWrapper: inst.wrapper,
+      hostRoot: hostInst?.lod0Group,
+      stemOffset: vSpec.stemRadius * (0.95 + vSpec.surfaceClearance),
+    })
+    viewport.updateVineEditVisuals(paths, inst.wrapper, vineEditStrandId, vineEditPointIdx)
+    syncSelectedTransformInputs()
+    updateBrushUi()
+  } else {
+    vineEditItemId = undefined
+    viewport.setVineEditMode(false)
+    if (selectedId) {
+      const selItem = sceneSpec.items.find(x => x.id === selectedId)
+      const selInst = instances.get(selectedId)
+      viewport.attachSelection(selItem ? selectedId : undefined, selInst?.wrapper, Boolean(selItem?.locked))
+    }
+    syncSelectedTransformInputs()
+    updateBrushUi()
+  }
+}
+
 let viewport: AssemblyViewport | undefined
 try {
   viewport = new AssemblyViewport(byId('canvas'), {
@@ -739,11 +1111,13 @@ try {
       item.position = pos
       item.rotation = rotDeg
       item.scale = scale
+      syncAttachedVinesTransform(id)
       if (selectedId === id) syncSelectedTransformInputs()
     },
     onTransformCommit: id => {
       const item = sceneSpec.items.find(x => x.id === id)
       if (item) {
+        syncAttachedVinesTransform(id)
         activityLog.action(`拖拽变换「${item.name}」`, {
           id: item.id,
           position: item.position,
@@ -752,6 +1126,52 @@ try {
         }, 'scene')
       }
       commitGestureUndo()
+    },
+    onVineSelectPoint: (strandId, pointIdx) => {
+      vineEditStrandId = strandId
+      vineEditPointIdx = pointIdx
+      updateVineEditOverlayForActiveItem()
+    },
+    onVineDragStart: (strandId, pointIdx) => {
+      vineEditStrandId = strandId
+      vineEditPointIdx = pointIdx
+      beginGestureUndo()
+    },
+    onVineDragMove: (strandId, pointIdx, localPos) => {
+      const item = vineEditItemId ? sceneSpec.items.find(x => x.id === vineEditItemId) : undefined
+      if (!item || !isVineItem(item)) return
+      const inst = instances.get(item.id)
+      const resolved = inst?.lod0Group.userData.resolvedVinePaths as VinePathSpec[] | undefined
+      const base = materializeVinePaths(item.payload, resolved)
+      const nextPaths = updateVineControlPoint(base, strandId, pointIdx, localPos)
+      const nextSpec: TreeSpec = {
+        ...item.payload,
+        vine: { ...(item.payload.vine ?? defaultVine), paths: nextPaths },
+      }
+      void remeshOrRemountSceneVine(item, nextSpec)
+    },
+    onVineDragEnd: moved => {
+      if (moved) commitGestureUndo()
+      else pendingGestureUndo = undefined
+      const item = vineEditItemId ? sceneSpec.items.find(x => x.id === vineEditItemId) : undefined
+      if (item) syncVineControlsUi(item)
+    },
+    onVineAddPoint: (localPos: XYZ) => {
+      const item = vineEditItemId ? sceneSpec.items.find(x => x.id === vineEditItemId) : undefined
+      if (!item || !isVineItem(item)) return
+      const inst = instances.get(item.id)
+      const resolved = inst?.lod0Group.userData.resolvedVinePaths as VinePathSpec[] | undefined
+      pushUndo()
+      const base = materializeVinePaths(item.payload, resolved)
+      ensureSceneVineSelection(base)
+      const res = insertVineControlPoint(base, vineEditStrandId ?? base[0]?.id ?? 1, localPos, 'nearest')
+      vineEditStrandId = res.strandId
+      vineEditPointIdx = res.insertedIndex
+      const nextSpec: TreeSpec = {
+        ...item.payload,
+        vine: { ...(item.payload.vine ?? defaultVine), paths: res.paths },
+      }
+      void remeshOrRemountSceneVine(item, nextSpec)
     },
     onContextLost: lost => {
       message(lost ? 'WebGL 渲染上下文已丢失，正在尝试恢复…' : 'WebGL 渲染上下文已恢复', lost)
@@ -923,15 +1343,20 @@ function updateBrushUi() {
   }
   byId('as-t-custom-row').hidden = terrainOpts.material !== 'custom'
 
-  byId('as-gesture-hint').textContent = grassActive
-    ? '🌿 刷草笔刷已开启（其他模型已锁定）· 左键拖拽绘制 · Shift+左键擦除 · 右键旋转 · [ / ] 或 Shift+滚轮 调半径 · B 退出'
-    : terrainActive
-      ? '🎨 地形材质笔刷已开启（其他模型已锁定）· 左键拖拽绘制 · Shift+左键还原基底 · 右键旋转 · [ / ] 或 Shift+滚轮 调半径 · T 退出'
-      : '单击选中资产 · W移动 E旋转 R缩放 G贴地 B刷草 T地形笔刷 · 左键旋转视角 · 滚轮缩放 · 右键平移'
+  byId('as-gesture-hint').textContent = viewport?.isVineEditMode()
+    ? '🌿 藤蔓路径编辑已开启 · 左键添加/拖拽控制点 · 右键旋转 · Delete 删点 · V / Esc 退出'
+    : grassActive
+      ? '🌿 刷草笔刷已开启（其他模型已锁定）· 左键拖拽绘制 · Shift+左键擦除 · 右键旋转 · [ / ] 或 Shift+滚轮 调半径 · B 退出'
+      : terrainActive
+        ? '🎨 地形材质笔刷已开启（其他模型已锁定）· 左键拖拽绘制 · Shift+左键还原基底 · 右键旋转 · [ / ] 或 Shift+滚轮 调半径 · T 退出'
+        : '单击选中资产 · W移动 E旋转 R缩放 G贴地 B刷草 T地形笔刷 · 左键旋转视角 · 滚轮缩放 · 右键平移'
 }
 
 function setActiveBrushTool(tool: ActiveBrushTool) {
   if (!viewport) return
+  if (tool !== 'none' && viewport.isVineEditMode()) {
+    setSceneVineEditMode(false)
+  }
   // Flush/commit any in-flight brush stroke or gizmo drag BEFORE changing activeBrushTool
   // so onBrushStrokeEnd() still persists sceneSpec.groundPaint for the outgoing tool.
   viewport.cancelActiveDrag()
@@ -1170,6 +1595,74 @@ function syncSelectedTransformInputs() {
     ;(byId('as-rc2-strata') as HTMLInputElement).value = String(rc.strataStrength)
     byId('as-rc2-strata-out').textContent = rc.strataStrength.toFixed(2)
   }
+  const clayBox = byId('as-clay-box')
+  const showClay = item.kind === 'clay'
+  clayBox.hidden = !showClay
+  if (showClay) {
+    const cs = parseClaySpec(item.payload as ClayAssetSpec)
+    const archSel = byId<HTMLSelectElement>('as-clay-archetype')
+    archSel.value = cs.archetype
+    archSel.disabled = item.locked
+    const seedInp = byId<HTMLInputElement>('as-clay-seed')
+    if (document.activeElement !== seedInp) seedInp.value = String(cs.seed)
+    seedInp.disabled = item.locked
+    byId<HTMLButtonElement>('as-clay-reseed').disabled = item.locked
+    const scaleInp = byId<HTMLInputElement>('as-clay-scale')
+    if (document.activeElement !== scaleInp) scaleInp.value = String(cs.scale)
+    scaleInp.disabled = item.locked
+    byId('as-clay-scale-out').textContent = `${cs.scale.toFixed(2)}×`
+  }
+  byId<HTMLButtonElement>('as-host-add-vine-btn').hidden = !isEligibleVineHost(item)
+  syncVineControlsUi(item)
+}
+
+function syncVineControlsUi(item: AssemblyItem) {
+  const vineBox = byId('as-vine-box')
+  if (!isVineItem(item)) {
+    vineBox.hidden = true
+    return
+  }
+  vineBox.hidden = false
+  const hostSel = byId<HTMLSelectElement>('as-vine-host-select')
+  const hosts = sceneSpec.items.filter(x => x.id !== item.id && isEligibleVineHost(x))
+  hostSel.innerHTML = `<option value="">独立无宿主</option>` + hosts
+    .map(h => `<option value="${esc(h.id)}">${esc(h.name)}</option>`)
+    .join('')
+  hostSel.value = item.hostItemId && hosts.some(h => h.id === item.hostItemId) ? item.hostItemId : ''
+
+  const editingThis = Boolean(viewport?.isVineEditMode() && vineEditItemId === item.id)
+  const editToggle = byId<HTMLButtonElement>('as-vine-edit-toggle')
+  editToggle.setAttribute('aria-pressed', String(editingThis))
+  editToggle.textContent = editingThis ? '⏹ 退出 3D 藤蔓路径编辑 (V)' : '🌿 编辑 3D 藤蔓路径 (V)'
+  byId('as-vine-edit-controls').hidden = !editingThis
+
+  const paths = getActiveSceneVinePaths(item)
+  ensureSceneVineSelection(paths)
+  const strandIdx = paths.findIndex(p => p.id === vineEditStrandId)
+  const strand = strandIdx >= 0 ? paths[strandIdx] : undefined
+  const hasExplicit = Boolean(item.payload.vine?.paths && item.payload.vine.paths.length > 0)
+  byId('as-vine-edit-status').textContent = strand
+    ? `藤蔓 ${strandIdx + 1}/${paths.length} · 点 ${vineEditPointIdx + 1}/${strand.controlPoints.length}${hasExplicit ? ' · 已手调' : ' · 自动'}`
+    : '暂无路径点'
+  const tool = viewport?.getVineEditTool() ?? 'select'
+  document.querySelector<HTMLButtonElement>('#as-vine-edit-controls [data-vine-tool="select"]')?.setAttribute('aria-pressed', String(tool === 'select'))
+  document.querySelector<HTMLButtonElement>('#as-vine-edit-controls [data-vine-tool="add"]')?.setAttribute('aria-pressed', String(tool === 'add'))
+  byId<HTMLButtonElement>('as-vine-del-pt').disabled = !strand || strand.controlPoints.length <= 2
+  byId<HTMLButtonElement>('as-vine-del-strand').disabled = paths.length <= 1
+  byId<HTMLButtonElement>('as-vine-reset-paths').disabled = !hasExplicit
+
+  const v = item.payload.vine ?? defaultVine
+  const setSlider = (slId: string, outId: string, val: number, digits = 2) => {
+    const inp = byId<HTMLInputElement>(slId)
+    if (document.activeElement !== inp) inp.value = String(val)
+    byId(outId).textContent = val.toFixed(digits)
+  }
+  setSlider('as-vine-sparsity', 'as-vine-sparsity-out', v.leafSparsity, 2)
+  setSlider('as-vine-wrap', 'as-vine-wrap-out', v.wrapTightness, 2)
+  setSlider('as-vine-radius', 'as-vine-radius-out', v.stemRadius, 3)
+  setSlider('as-vine-flower', 'as-vine-flower-out', v.flowerDensity, 2)
+  const seedInp = byId<HTMLInputElement>('as-vine-seed')
+  if (document.activeElement !== seedInp) seedInp.value = String(item.payload.seed)
 }
 
 function renderHierarchy() {
@@ -1188,6 +1681,7 @@ function renderHierarchy() {
       <span class="as-hier-name" title="${esc(item.name)}">${esc(item.name)}</span>
       <div class="as-hier-btns">
         ${item.kind === 'tree' ? `<button type="button" data-hact="edit-tree" data-hid="${esc(item.id)}" title="在树木工作台编辑并返回实时更新">✎</button>` : ''}
+        ${item.kind === 'clay' ? `<button type="button" data-hact="open-clay" data-hid="${esc(item.id)}" title="在粘土植物工作台打开当前原型">✎</button>` : ''}
         <button type="button" data-hact="vis" data-hid="${esc(item.id)}" title="${item.visible ? '隐藏' : '显示'}">${item.visible ? '👁' : '🚫'}</button>
         <button type="button" data-hact="lock" data-hid="${esc(item.id)}" title="${item.locked ? '解锁编辑' : '锁定位置'}">${item.locked ? '🔒' : '🔓'}</button>
         <button type="button" data-hact="dup" data-hid="${esc(item.id)}" title="复制一份">⧉</button>
@@ -1200,6 +1694,9 @@ function renderHierarchy() {
 
 function selectItem(id: string | undefined) {
   selectedId = id && sceneSpec.items.some(x => x.id === id) ? id : undefined
+  if (viewport?.isVineEditMode() && vineEditItemId !== selectedId) {
+    setSceneVineEditMode(false)
+  }
   const item = selectedId ? sceneSpec.items.find(x => x.id === selectedId) : undefined
   const inst = selectedId ? instances.get(selectedId) : undefined
   viewport?.attachSelection(selectedId, inst?.wrapper, Boolean(item?.locked))
@@ -1220,7 +1717,19 @@ async function mountSingleItem(item: AssemblyItem, expectedBuildSeq?: number): P
   if (!viewport) return undefined
   const revision = (mountRevisions.get(item) ?? 0) + 1
   mountRevisions.set(item, revision)
-  const inst = await buildAssemblyItem(item, sharedTextures, { distantLod: distantLodEnabled })
+  let hostObject: Object3D | undefined
+  let hostTargetMatrix: Matrix4 | undefined
+  if (isVineItem(item) && item.hostItemId) {
+    const hostInst = instances.get(item.hostItemId)
+    if (hostInst) {
+      hostObject = hostInst.lod0Group
+      hostTargetMatrix = composeItemMatrix(item).invert()
+    }
+  }
+  const inst = await buildAssemblyItem(item, sharedTextures, {
+    distantLod: distantLodEnabled,
+    ...(hostObject ? { hostObject, hostTargetMatrix } : {}),
+  })
   if (
     mountRevisions.get(item) !== revision
     || !sceneSpec.items.includes(item)
@@ -1231,12 +1740,16 @@ async function mountSingleItem(item: AssemblyItem, expectedBuildSeq?: number): P
   }
   const existing = instances.get(item.id)
   if (existing) {
+    viewport.detachIfMatches(existing.wrapper)
     viewport.itemsRoot.remove(existing.wrapper)
     existing.dispose()
     instances.delete(item.id)
   }
   instances.set(item.id, inst)
   viewport.itemsRoot.add(inst.wrapper)
+  if (selectedId === item.id && !viewport.isVineEditMode() && expectedBuildSeq === undefined) {
+    viewport.attachSelection(item.id, inst.wrapper, Boolean(item.locked))
+  }
   if (inst.lod) viewport.updateLods()
   return inst
 }
@@ -1264,8 +1777,16 @@ async function rebuildAllItems(reframe = false) {
     let mountedCount = 0
     let sliceStart = typeof performance !== 'undefined' ? performance.now() : Date.now()
     let progressShown = false
+    if (total > 0) {
+      showSceneProgress(0, total)
+      progressShown = true
+    }
 
-    for (const item of sceneSpec.items) {
+    const mountOrder = [
+      ...sceneSpec.items.filter(it => !it.hostItemId),
+      ...sceneSpec.items.filter(it => Boolean(it.hostItemId)),
+    ]
+    for (const item of mountOrder) {
       if (token !== buildSeq) return
       await mountSingleItem(item, token)
       if (token !== buildSeq) return
@@ -1346,6 +1867,23 @@ async function setDistantLodEnabled(enabled: boolean, announce = true) {
       viewport.updateLods()
       viewport.refreshShadows()
       selectItem(selectedId && instances.has(selectedId) ? selectedId : undefined)
+      if (viewport.isVineEditMode() && vineEditItemId) {
+        const activeVineItem = sceneSpec.items.find(x => x.id === vineEditItemId)
+        const freshInst = instances.get(vineEditItemId)
+        if (activeVineItem && freshInst && isVineItem(activeVineItem)) {
+          const hostInst = activeVineItem.hostItemId ? instances.get(activeVineItem.hostItemId) : undefined
+          const vSpec = activeVineItem.payload.vine ?? defaultVine
+          viewport.setVineEditTarget({
+            itemId: activeVineItem.id,
+            vineWrapper: freshInst.wrapper,
+            hostRoot: hostInst?.lod0Group,
+            stemOffset: vSpec.stemRadius * (0.95 + vSpec.surfaceClearance),
+          })
+          updateVineEditOverlayForActiveItem()
+        } else {
+          setSceneVineEditMode(false)
+        }
+      }
       updateStatsUi()
     } finally {
       if (token === buildSeq) hideSceneProgress()
@@ -1372,7 +1910,15 @@ function pickPlacementPosition(item: AssemblyItem): [number, number, number] {
     const ang = ring * 2.399963 // golden angle scatter
     candidates.push([Math.cos(ang) * r, Math.sin(ang) * r])
   }
-  const minGap = item.kind === 'rock' || item.kind === 'rock-c2' || item.category === 'grass' || item.category === 'flower' ? 0.65 : 1.05
+  const minGap = item.kind === 'clay'
+    ? ((item.payload as ClayAssetSpec).archetype === 'clay-forest-diorama'
+      ? 1.45
+      : getClayPreset((item.payload as ClayAssetSpec).archetype).category === 'tree'
+        ? 1.05
+        : 0.75)
+    : item.kind === 'rock' || item.kind === 'rock-c2' || item.category === 'grass' || item.category === 'flower'
+      ? 0.65
+      : 1.05
   for (const [cx, cz] of candidates) {
     const crowded = sceneSpec.items.some(other => Math.hypot(other.position[0] - cx, other.position[2] - cz) < minGap)
     if (!crowded) return [Number(cx.toFixed(2)), 0, Number(cz.toFixed(2))]
@@ -1387,17 +1933,35 @@ async function addAssetItem(templateItem: AssemblyItem, customPos?: [number, num
   pushUndo()
   const item = cloneJson(templateItem)
   item.id = makeItemId(item.kind)
-  item.position = customPos ?? pickPlacementPosition(item)
+
+  let attachedAuto = false
+  if (isVineItem(item) && !item.hostItemId && !customPos) {
+    const selHost = selectedId ? sceneSpec.items.find(x => x.id === selectedId && isEligibleVineHost(x)) : undefined
+    const eligible = sceneSpec.items.filter(isEligibleVineHost)
+    const targetHost = selHost ?? (eligible.length === 1 ? eligible[0] : undefined)
+    if (targetHost) {
+      item.hostItemId = targetHost.id
+      item.position = [...targetHost.position]
+      item.rotation = [...targetHost.rotation]
+      item.scale = [...targetHost.scale]
+      if (item.payload.vine) item.payload.vine.hostKind = 'none'
+      attachedAuto = true
+    }
+  }
+  if (!attachedAuto) {
+    item.position = customPos ?? pickPlacementPosition(item)
+  }
+
   sceneSpec.items.push(item)
   const inst = await mountSingleItem(item)
-  if (inst && item.position[1] === 0 && Math.abs(inst.localMinY) > 0.002) {
+  if (!attachedAuto && inst && item.position[1] === 0 && Math.abs(inst.localMinY) > 0.002) {
     item.position[1] = Number((-inst.localMinY * item.scale[1]).toFixed(3))
     applyItemTransform(inst.wrapper, item)
   }
   viewport?.refreshShadows()
   selectItem(item.id)
-  activityLog.action(`放置资产「${item.name}」`, { id: item.id, kind: item.kind, position: item.position }, 'scene')
-  message(`已放置「${item.name}」（当前共 ${sceneSpec.items.length} 个资产）`)
+  activityLog.action(`放置资产「${item.name}」`, { id: item.id, kind: item.kind, hostItemId: item.hostItemId, position: item.position }, 'scene')
+  message(attachedAuto ? `已放置「${item.name}」并自动附着宿主（当前共 ${sceneSpec.items.length} 个资产）` : `已放置「${item.name}」（当前共 ${sceneSpec.items.length} 个资产）`)
   return item.id
 }
 
@@ -1405,10 +1969,21 @@ async function duplicateItem(id: string) {
   const src = sceneSpec.items.find(x => x.id === id)
   if (!src) return
   pushUndo()
+  const srcInst = instances.get(id)
   const copy = cloneJson(src)
   copy.id = makeItemId(copy.kind)
   copy.name = `${src.name.replace(/\s+#\d+$/, '')} #${sceneSpec.items.length + 1}`
   copy.locked = false
+  if (isVineItem(copy)) {
+    delete copy.hostItemId
+    const v = copy.payload.vine ?? defaultVine
+    const resolved = srcInst?.lod0Group.userData.resolvedVinePaths as VinePathSpec[] | undefined
+    copy.payload.vine = {
+      ...v,
+      hostKind: 'none',
+      paths: (v.paths && v.paths.length > 0) ? cloneVinePaths(v.paths) : cloneVinePaths(resolved),
+    }
+  }
   copy.position = [
     Number((src.position[0] + 0.65).toFixed(2)),
     src.position[1],
@@ -1433,6 +2008,7 @@ function groundSelectedItem() {
   if (!box.isEmpty() && Number.isFinite(box.min.y)) {
     item.position[1] = Number((item.position[1] - box.min.y).toFixed(3))
     applyItemTransform(inst.wrapper, item)
+    syncAttachedVinesTransform(item.id)
     viewport?.refreshSelectionBox()
     viewport?.refreshShadows()
     syncSelectedTransformInputs()
@@ -1455,13 +2031,18 @@ async function reseedSelectedItem() {
     ;(item.payload as RockSpec).seed = nextSeed
   } else if (item.kind === 'rock-c2') {
     ;(item.payload as PolyCRockSpec).seed = nextSeed
-  } else {
+  } else if (item.kind === 'clay') {
+    ;(item.payload as ClayAssetSpec).seed = nextSeed
+  } else if (item.kind === 'wall-host') {
+    ;(item.payload as WallHostSpec).seed = nextSeed
+  } else if (item.kind === 'ai') {
     const ai = item.payload as AiSceneSpec
     for (let i = 0; i < ai.parts.length; i++) {
       ai.parts[i].spec.seed = nextSeed + i * 31
     }
   }
   await mountSingleItem(item)
+  await remountAttachedVines(item.id)
   viewport?.refreshShadows()
   selectItem(item.id)
   activityLog.action(`随机新造型「${item.name}」(seed=${nextSeed})`, { id: item.id, seed: nextSeed }, 'scene')
@@ -1475,17 +2056,32 @@ function mirrorSelectedItem() {
   pushUndo()
   item.rotation[1] = Number((((item.rotation[1] + 180) % 360 + 540) % 360 - 180).toFixed(1))
   applyItemTransform(inst.wrapper, item)
+  syncAttachedVinesTransform(item.id)
   viewport?.refreshSelectionBox()
   viewport?.refreshShadows()
   syncSelectedTransformInputs()
   activityLog.action(`水平转向「${item.name}」→ ${item.rotation[1]}°`, { id: item.id }, 'scene')
 }
 
-function deleteItem(id: string) {
+async function deleteItem(id: string) {
   const idx = sceneSpec.items.findIndex(x => x.id === id)
   if (idx < 0) return
   const removed = sceneSpec.items[idx]
   pushUndo()
+  const detachedDeps: AssemblyItem[] = []
+  for (const dep of sceneSpec.items) {
+    if (dep.hostItemId === id) {
+      bakeResolvedVinePathsIfEmpty(dep)
+      if (isVineItem(dep) && dep.payload.vine) {
+        dep.payload.vine.hostKind = 'none'
+      }
+      delete dep.hostItemId
+      detachedDeps.push(dep)
+    }
+  }
+  if (viewport?.isVineEditMode() && vineEditItemId === id) {
+    setSceneVineEditMode(false)
+  }
   sceneSpec.items.splice(idx, 1)
   const inst = instances.get(id)
   if (inst) {
@@ -1495,12 +2091,36 @@ function deleteItem(id: string) {
   }
   viewport?.refreshShadows()
   if (selectedId === id) selectItem(undefined)
-  else renderHierarchy()
+  else {
+    syncSelectedTransformInputs()
+    renderHierarchy()
+  }
   activityLog.action(`删除场景资产「${removed.name}」`, { id, remaining: sceneSpec.items.length }, 'scene')
   message(`已移除「${removed.name}」`)
+
+  if (detachedDeps.length > 0) {
+    for (const dep of detachedDeps) {
+      if (!sceneSpec.items.includes(dep)) continue
+      const freshDepInst = await mountSingleItem(dep)
+      if (freshDepInst && viewport?.isVineEditMode() && vineEditItemId === dep.id && isVineItem(dep)) {
+        const vSpec = dep.payload.vine ?? defaultVine
+        viewport.setVineEditTarget({
+          itemId: dep.id,
+          vineWrapper: freshDepInst.wrapper,
+          hostRoot: undefined,
+          stemOffset: vSpec.stemRadius * (0.95 + vSpec.surfaceClearance),
+        })
+        updateVineEditOverlayForActiveItem()
+      }
+    }
+    viewport?.refreshShadows()
+    updateStatsUi()
+  }
 }
 
 async function applyUndo() {
+  const wasVineEdit = Boolean(viewport?.isVineEditMode())
+  const prevEditId = vineEditItemId
   viewport?.cancelActiveDrag()
   if (pendingGestureUndo) commitGestureUndo()
   const snap = undoStack.pop()
@@ -1510,10 +2130,15 @@ async function applyUndo() {
   selectedId = snap.selectedId
   syncHistoryButtons()
   await rebuildAllItems(false)
+  if (wasVineEdit && prevEditId && sceneSpec.items.some(x => x.id === prevEditId)) {
+    setSceneVineEditMode(true, prevEditId)
+  }
   message('已撤销上一步操作')
 }
 
 async function applyRedo() {
+  const wasVineEdit = Boolean(viewport?.isVineEditMode())
+  const prevEditId = vineEditItemId
   viewport?.cancelActiveDrag()
   const snap = redoStack.pop()
   if (!snap) return
@@ -1522,6 +2147,9 @@ async function applyRedo() {
   selectedId = snap.selectedId
   syncHistoryButtons()
   await rebuildAllItems(false)
+  if (wasVineEdit && prevEditId && sceneSpec.items.some(x => x.id === prevEditId)) {
+    setSceneVineEditMode(true, prevEditId)
+  }
   message('已重做操作')
 }
 
@@ -1532,12 +2160,24 @@ interface PaletteEntry {
   name: string
   subtitle: string
   icon: string
+  ecoCategory: Exclude<AssemblyEcoFilter, 'all'>
   thumb?: string
   create: () => AssemblyItem
 }
 
+function resolveCuratedEco(c: CuratedAssetTemplate): Exclude<AssemblyEcoFilter, 'all'> {
+  if (c.ecoCategory && c.ecoCategory !== 'all') return c.ecoCategory
+  if (c.category === 'rock') return 'rock'
+  if (c.category === 'aquatic') return 'aquatic'
+  if (c.category === 'vine') return 'vine'
+  if (c.category === 'deadwood' || c.category === 'tree') return 'forest'
+  if (c.category === 'shrub' || c.category === 'grass' || c.category === 'flower') return 'terrestrial'
+  return inferTreeEcoCategory(c.create().payload as TreeSpec)
+}
+
 function savedPresetToEntry(p: SavedPreset, group: string): PaletteEntry {
   const hasTex = Boolean(p.textures && Object.keys(p.textures).length > 0)
+  const ecoCategory = inferSavedPresetEcoCategory(p)
   if (p.scope === 'rock') {
     const isC2 = p.kind === 'rock-c2'
     return {
@@ -1546,31 +2186,40 @@ function savedPresetToEntry(p: SavedPreset, group: string): PaletteEntry {
       name: p.name,
       subtitle: `${p.kindLabel} · ${fmt.format(p.triangles)} 面`,
       icon: isC2 ? '💎' : '🪨',
+      ecoCategory,
       thumb: p.thumbnail || undefined,
       create: () => isC2
         ? createRockC2Item((p as SavedPreset<PolyCRockSpec>).payload, { name: p.name })
         : createRockItem((p as SavedPreset<RockSpec>).payload, { name: p.name }),
     }
   }
+  if (p.scope === 'clay') {
+    const claySpec = parseClaySpec(p.payload)
+    const clayMeta = getClayPreset(claySpec.archetype)
+    const clayEco = isValidEcoCategory(p.ecoCategory)
+      ? p.ecoCategory
+      : inferClayEcoCategory(claySpec.archetype)
+    return {
+      key: `saved:${p.id}`,
+      group,
+      name: p.name,
+      subtitle: `${p.kindLabel} · ${fmt.format(p.triangles)} 面`,
+      icon: clayPresetIcon(claySpec.archetype, clayMeta.category),
+      ecoCategory: clayEco,
+      thumb: p.thumbnail || undefined,
+      create: () => createClayItem(claySpec, { name: p.name }),
+    }
+  }
   const isTreeScope = p.scope === 'tree'
   const treeSpec = isTreeScope ? (p as SavedPreset<TreeSpec>).payload : undefined
-  const inferredCat = treeSpec
-    ? (treeSpec.kind === 'flowerbed' || treeSpec.kind === 'lotus'
-        ? 'flower'
-        : treeSpec.kind === 'grass' || treeSpec.kind === 'fern'
-          ? 'grass'
-          : treeSpec.kind === 'botanical'
-            ? inferCategoryFromTree(treeSpec)
-            : treeSpec.kind === 'broadleaf' && treeSpec.trunk.height < 2.1
-              ? 'shrub'
-              : 'tree')
-    : 'tree'
+  const inferredCat = treeSpec ? inferCategoryFromTree(treeSpec) : 'tree'
   return {
     key: `saved:${p.id}`,
     group,
     name: p.name,
     subtitle: `${p.kindLabel} · ${fmt.format(p.triangles)} 面${hasTex ? ' · 含自定义贴图' : ''}`,
-    icon: p.scope === 'ai' ? '✦' : (treeSpec?.kind === 'bamboo' ? '🎋' : treeSpec?.kind === 'lotus' ? '🪷' : treeSpec?.kind === 'botanical' ? '🌱' : '🌳'),
+    icon: p.scope === 'ai' ? '✦' : (treeSpec?.kind === 'bamboo' ? '🎋' : treeSpec?.kind === 'lotus' ? '🪷' : treeSpec?.kind === 'underwater' ? '🪸' : treeSpec?.kind === 'vine' ? '🪴' : treeSpec?.kind === 'botanical' ? '🌱' : '🌳'),
+    ecoCategory,
     thumb: p.thumbnail || undefined,
     create: () => p.scope === 'ai'
       ? createAiItem((p as SavedPreset<AiSceneSpec>).payload, { name: p.name })
@@ -1583,7 +2232,7 @@ function savedPresetToEntry(p: SavedPreset, group: string): PaletteEntry {
 }
 
 function isLowPlantKind(kind: SavedPreset['kind'], payload?: TreeSpec): boolean {
-  if (kind === 'grass' || kind === 'fern' || kind === 'flowerbed' || kind === 'lotus' || kind === 'botanical') return true
+  if (kind === 'grass' || kind === 'fern' || kind === 'flowerbed' || kind === 'lotus' || kind === 'botanical' || kind === 'underwater' || kind === 'vine') return true
   if (kind === 'broadleaf' && payload && payload.trunk.height < 2.1 && payload.trunk.radius < 0.09) return true
   return false
 }
@@ -1594,22 +2243,22 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
 
   if (tab === 'mine') {
     for (const p of savedPresets) {
-      entries.push(savedPresetToEntry(p, `★ 树木 / 石头 / AI 预设库（${savedPresets.length}）`))
+      entries.push(savedPresetToEntry(p, `★ 树木 / 石头 / 粘土 / AI 预设库（${savedPresets.length}）`))
     }
     const overriddenTreeIds = treeDefaults.listIds()
     for (const id of overriddenTreeIds) {
       const over = treeDefaults.get(id)
       if (!over) continue
       const base = over.spec
-      const isLow = id.startsWith('shrub-') || id === 'conifer-shrub' || base.kind === 'grass' || base.kind === 'fern' || base.kind === 'flowerbed' || base.kind === 'lotus'
-      const cat = base.kind === 'flowerbed' || base.kind === 'lotus' ? 'flower' : base.kind === 'grass' || base.kind === 'fern' ? 'grass' : isLow ? 'shrub' : 'tree'
+      const cat = inferCategoryFromTree(base)
       const hasTex = Boolean(over.textures && Object.keys(over.textures).length > 0)
       entries.push({
         key: `override-tree:${id}`,
         group: `✎ 树木工作台 · 已改默认预设（${overriddenTreeIds.length}）`,
         name: presets[id].name,
-        subtitle: `${base.kind === 'bamboo' ? '竹子' : base.kind === 'lotus' ? '荷花' : base.kind === 'conifer' ? '针叶树' : base.kind === 'palm' ? '棕榈' : categoryLabels[cat]} · 已同步修改${hasTex ? ' · 含贴图' : ''}`,
-        icon: base.kind === 'bamboo' ? '🎋' : base.kind === 'lotus' ? '🪷' : categoryIcons[cat],
+        subtitle: `${base.kind === 'bamboo' ? '竹子' : base.kind === 'lotus' ? '荷花' : base.kind === 'underwater' ? '水底植物' : base.kind === 'conifer' ? '针叶树' : base.kind === 'palm' ? '棕榈' : categoryLabels[cat]} · 已同步修改${hasTex ? ' · 含贴图' : ''}`,
+        icon: base.kind === 'bamboo' ? '🎋' : base.kind === 'lotus' ? '🪷' : base.kind === 'underwater' ? '🪸' : categoryIcons[cat],
+        ecoCategory: classifyPresetId(id),
         create: () => createTreeItem(over.spec, {
           name: presets[id].name,
           category: cat,
@@ -1627,6 +2276,7 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
         name: rockPresets[id].name,
         subtitle: '石头工作台已改默认',
         icon: '🪨',
+        ecoCategory: 'rock',
         create: () => createRockItem(over.spec, { name: rockPresets[id].name }),
       })
     }
@@ -1644,6 +2294,7 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
         name: c.name,
         subtitle: c.subtitle,
         icon: categoryIcons[c.category],
+        ecoCategory: resolveCuratedEco(c),
         create: c.create,
       })
     }
@@ -1651,7 +2302,7 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
   }
 
   if (tab === 'trees') {
-    const savedTrees = savedPresets.filter(p => p.scope !== 'rock' && (p.scope === 'ai' || !isLowPlantKind(p.kind, p.scope === 'tree' ? (p as SavedPreset<TreeSpec>).payload : undefined)))
+    const savedTrees = savedPresets.filter(p => p.scope !== 'rock' && p.scope !== 'clay' && (p.scope === 'ai' || !isLowPlantKind(p.kind, p.scope === 'tree' ? (p as SavedPreset<TreeSpec>).payload : undefined)))
     for (const p of savedTrees) {
       entries.push(savedPresetToEntry(p, `★ 我的树木预设（${savedTrees.length}）`))
     }
@@ -1662,6 +2313,7 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
         name: c.name,
         subtitle: c.subtitle,
         icon: categoryIcons[c.category],
+        ecoCategory: resolveCuratedEco(c),
         create: c.create,
       })
     }
@@ -1678,6 +2330,7 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
         name: over ? `${presets[id].name} · 已改` : presets[id].name,
         subtitle: base.kind === 'conifer' ? '针叶树' : base.kind === 'palm' ? '棕榈树' : base.kind === 'bamboo' ? '竹子' : '阔叶/观花树',
         icon: base.kind === 'bamboo' ? '🎋' : '🌳',
+        ecoCategory: classifyPresetId(id),
         create: () => createTreeItem(over?.spec ?? presetSpec(id), {
           name: presets[id].name,
           customTextures: over?.textures,
@@ -1692,13 +2345,14 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
     for (const p of savedPlants) {
       entries.push(savedPresetToEntry(p, `★ 我的灌花草预设（${savedPlants.length}）`))
     }
-    for (const c of curatedAssemblyAssets.filter(x => x.category === 'shrub' || x.category === 'grass' || x.category === 'flower')) {
+    for (const c of curatedAssemblyAssets.filter(x => x.category === 'shrub' || x.category === 'grass' || x.category === 'flower' || x.category === 'aquatic' || x.category === 'vine')) {
       entries.push({
         key: c.id,
         group: '✿ 参考图精选灌木 / 花草',
         name: c.name,
         subtitle: c.subtitle,
         icon: categoryIcons[c.category],
+        ecoCategory: resolveCuratedEco(c),
         create: c.create,
       })
     }
@@ -1713,6 +2367,7 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
         name: over ? `${presets[id].name} · 已改` : presets[id].name,
         subtitle: `风格化手绘植物 · ${categoryLabels[cat]}`,
         icon: cat === 'flower' ? '💐' : cat === 'shrub' ? '🌿' : '🌱',
+        ecoCategory: classifyPresetId(id),
         create: () => createTreeItem(over?.spec ?? presetSpec(id), {
           name: presets[id].name,
           category: cat,
@@ -1721,24 +2376,106 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
       })
     }
     const lowIds = presetIds.filter(id =>
-      id.startsWith('shrub-') || id === 'conifer-shrub' || presets[id].kind === 'grass' || presets[id].kind === 'fern' || presets[id].kind === 'flowerbed' || presets[id].kind === 'lotus',
+      id.startsWith('shrub-') || id === 'conifer-shrub' || presets[id].kind === 'grass' || presets[id].kind === 'fern' || presets[id].kind === 'flowerbed',
     )
     for (const id of lowIds) {
       const over = treeDefaults.get(id)
       const base = over?.spec ?? presetSpec(id)
-      const cat = base.kind === 'flowerbed' || base.kind === 'lotus' ? 'flower' : base.kind === 'grass' || base.kind === 'fern' ? 'grass' : 'shrub'
+      const cat = inferCategoryFromTree(base)
       entries.push({
         key: `plant:${id}`,
-        group: '内置灌木 / 草丛 / 花丛 / 荷花模板',
+        group: '内置灌木 / 草丛 / 花丛模板',
         name: over ? `${presets[id].name} · 已改` : presets[id].name,
-        subtitle: base.kind === 'lotus' ? '荷花水生' : categoryLabels[cat],
-        icon: base.kind === 'lotus' ? '🪷' : categoryIcons[cat],
+        subtitle: categoryLabels[cat],
+        icon: categoryIcons[cat],
+        ecoCategory: classifyPresetId(id),
         create: () => createTreeItem(over?.spec ?? presetSpec(id), {
           name: presets[id].name,
           category: cat,
           customTextures: over?.textures,
         }),
       })
+    }
+    const lotusIds = presetIds.filter(id => presets[id].kind === 'lotus')
+    for (const id of lotusIds) {
+      const over = treeDefaults.get(id)
+      const base = over?.spec ?? presetSpec(id)
+      const cat = inferCategoryFromTree(base)
+      entries.push({
+        key: `plant:${id}`,
+        group: '🪷 水植物（荷花）',
+        name: over ? `${presets[id].name} · 已改` : presets[id].name,
+        subtitle: '水植物 · 荷花水生',
+        icon: '🪷',
+        ecoCategory: classifyPresetId(id),
+        create: () => createTreeItem(over?.spec ?? presetSpec(id), {
+          name: presets[id].name,
+          category: cat,
+          customTextures: over?.textures,
+        }),
+      })
+    }
+    const underwaterIds = presetIds.filter(id => presets[id].kind === 'underwater')
+    for (const id of underwaterIds) {
+      const over = treeDefaults.get(id)
+      const base = over?.spec ?? presetSpec(id)
+      const cat = inferCategoryFromTree(base)
+      entries.push({
+        key: `plant:${id}`,
+        group: '🪸 水底植物 · 海带 / 珊瑚 / 海绵（10 套）',
+        name: over ? `${presets[id].name} · 已改` : presets[id].name,
+        subtitle: '水植物 · 水底生态',
+        icon: '🪸',
+        ecoCategory: classifyPresetId(id),
+        create: () => createTreeItem(over?.spec ?? presetSpec(id), {
+          name: presets[id].name,
+          category: cat,
+          customTextures: over?.textures,
+        }),
+      })
+    }
+    const vineIds = presetIds.filter(id => presets[id].kind === 'vine')
+    for (const id of vineIds) {
+      const over = treeDefaults.get(id)
+      const base = over?.spec ?? presetSpec(id)
+      const cat = inferCategoryFromTree(base)
+      entries.push({
+        key: `plant:${id}`,
+        group: '🪴 攀爬藤蔓（3 套）',
+        name: over ? `${presets[id].name} · 已改` : presets[id].name,
+        subtitle: '藤蔓 · 攀爬缠绕（支持附着宿主）',
+        icon: '🪴',
+        ecoCategory: classifyPresetId(id),
+        create: () => createTreeItem(over?.spec ?? presetSpec(id), {
+          name: presets[id].name,
+          category: cat,
+          customTextures: over?.textures,
+        }),
+      })
+    }
+    return entries
+  }
+
+  if (tab === 'clay') {
+    const savedClay = savedPresets.filter(p => p.scope === 'clay')
+    for (const p of savedClay) {
+      entries.push(savedPresetToEntry(p, `★ 我的粘土预设（${savedClay.length}）`))
+    }
+    for (const grp of CLAY_CATEGORY_GROUPS) {
+      const catPresets = CLAY_PRESETS.filter(p => p.category === grp.id)
+      if (!catPresets.length) continue
+      const groupTitle = `${grp.icon} ${grp.label}（${catPresets.length}）`
+      for (const p of catPresets) {
+        entries.push({
+          key: `clay:${p.id}`,
+          group: groupTitle,
+          name: p.name,
+          subtitle: p.benchmarkTag ? `${p.benchmarkTag} · ${p.description}` : p.description,
+          icon: clayPresetIcon(p.id, p.category),
+          ecoCategory: inferClayEcoCategory(p.id),
+          create: () => createClayItem(defaultClaySpec(p.id), { name: p.name }),
+        })
+      }
     }
     return entries
   }
@@ -1756,6 +2493,7 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
       name: meta.name,
       subtitle: meta.subtitle,
       icon: '💎',
+      ecoCategory: 'rock',
       create: () => createRockC2Item(defaultPolyCRockSpec(id), { name: meta.name }),
     })
   }
@@ -1766,6 +2504,7 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
       name: c.name,
       subtitle: c.subtitle,
       icon: '🪨',
+      ecoCategory: 'rock',
       create: c.create,
     })
   }
@@ -1777,10 +2516,112 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
       name: over ? `${rockPresets[id].name} · 已改` : rockPresets[id].name,
       subtitle: rockPresets[id].style === 'cel' ? '赛璐璐风格' : rockPresets[id].style === 'handpainted' ? '手绘裂纹风格' : '厚涂切面风格',
       icon: '🪨',
+      ecoCategory: 'rock',
       create: () => createRockItem(over?.spec ?? rockPresetSpec(id), { name: rockPresets[id].name }),
     })
   }
   return entries
+}
+
+function buildAllPaletteEntries(): PaletteEntry[] {
+  const seen = new Set<string>()
+  const out: PaletteEntry[] = []
+  const pushUnique = (entry: PaletteEntry) => {
+    if (seen.has(entry.key)) return
+    seen.add(entry.key)
+    out.push(entry)
+  }
+  const savedPresets = presetStore.list()
+  for (const p of savedPresets) {
+    pushUnique(savedPresetToEntry(p, `★ 我的预设库（${savedPresets.length}）`))
+  }
+  for (const c of curatedAssemblyAssets) {
+    pushUnique({
+      key: c.id,
+      group: '✿ 参考图精选资产',
+      name: c.name,
+      subtitle: c.subtitle,
+      icon: categoryIcons[c.category],
+      ecoCategory: resolveCuratedEco(c),
+      create: c.create,
+    })
+  }
+  for (const id of presetIds) {
+    const over = treeDefaults.get(id)
+    const base = over?.spec ?? presetSpec(id)
+    const cat = inferCategoryFromTree(base)
+    const isTree = (base.kind === 'broadleaf' || base.kind === 'conifer' || base.kind === 'palm' || base.kind === 'bamboo')
+      && !id.startsWith('shrub-') && id !== 'conifer-shrub'
+    pushUnique({
+      key: `${isTree ? 'tree' : 'plant'}:${id}`,
+      group: base.kind === 'lotus'
+        ? '🪷 水植物（荷花）'
+        : base.kind === 'underwater'
+          ? '🪸 水底植物（海带 / 珊瑚 / 海绵）'
+          : base.kind === 'vine'
+            ? '🪴 攀爬藤蔓（3 套）'
+            : base.kind === 'botanical'
+              ? '🌱 风格化高精植物库'
+              : isTree
+                ? '🌳 内置树木预设'
+                : '🌿 内置灌木 / 草丛 / 花丛',
+      name: over ? `${presets[id].name} · 已改` : presets[id].name,
+      subtitle: base.kind === 'lotus' ? '水植物 · 荷花水生' : base.kind === 'underwater' ? '水植物 · 水底生态' : base.kind === 'vine' ? '藤蔓 · 攀爬缠绕' : categoryLabels[cat],
+      icon: base.kind === 'bamboo' ? '🎋' : base.kind === 'lotus' ? '🪷' : base.kind === 'underwater' ? '🪸' : base.kind === 'vine' ? '🪴' : categoryIcons[cat],
+      ecoCategory: classifyPresetId(id),
+      create: () => createTreeItem(over?.spec ?? presetSpec(id), {
+        name: presets[id].name,
+        category: cat,
+        customTextures: over?.textures,
+      }),
+    })
+  }
+  for (const id of polyCRockPresetIds) {
+    const meta = polyCRockPresets[id]
+    pushUnique({
+      key: `rock-c2:${id}`,
+      group: '💎 路线 C2 · 显式布尔 512 PBR',
+      name: meta.name,
+      subtitle: meta.subtitle,
+      icon: '💎',
+      ecoCategory: 'rock',
+      create: () => createRockC2Item(defaultPolyCRockSpec(id), { name: meta.name }),
+    })
+  }
+  for (const id of rockPresetIds) {
+    const over = rockDefaults.get(id)
+    pushUnique({
+      key: `rock:${id}`,
+      group: '🪨 石头工作台预设',
+      name: over ? `${rockPresets[id].name} · 已改` : rockPresets[id].name,
+      subtitle: rockPresets[id].style === 'cel' ? '赛璐璐风格' : rockPresets[id].style === 'handpainted' ? '手绘裂纹风格' : '厚涂切面风格',
+      icon: '🪨',
+      ecoCategory: 'rock',
+      create: () => createRockItem(over?.spec ?? rockPresetSpec(id), { name: rockPresets[id].name }),
+    })
+  }
+  for (const grp of CLAY_CATEGORY_GROUPS) {
+    const catPresets = CLAY_PRESETS.filter(p => p.category === grp.id)
+    if (!catPresets.length) continue
+    const groupTitle = `🍄 ${grp.label}（${catPresets.length}）`
+    for (const p of catPresets) {
+      pushUnique({
+        key: `clay:${p.id}`,
+        group: groupTitle,
+        name: p.name,
+        subtitle: p.benchmarkTag ? `${p.benchmarkTag} · ${p.description}` : p.description,
+        icon: clayPresetIcon(p.id, p.category),
+        ecoCategory: inferClayEcoCategory(p.id),
+        create: () => createClayItem(defaultClaySpec(p.id), { name: p.name }),
+      })
+    }
+  }
+  return out
+}
+
+function matchesEcoKw(eco: Exclude<AssemblyEcoFilter, 'all'>, kw: string): boolean {
+  const meta = ecologicalMeta[eco]
+  return meta.label.toLowerCase().includes(kw) || meta.tags.some(t => t.toLowerCase().includes(kw))
 }
 
 let activePaletteEntries: PaletteEntry[] = []
@@ -1791,26 +2632,50 @@ function syncTreeLibBadge() {
   if (badge) badge.textContent = String(total)
 }
 
+function syncPaletteEcoButtons() {
+  for (const b of document.querySelectorAll<HTMLButtonElement>('[data-palette-eco]')) {
+    b.setAttribute('aria-pressed', String(b.dataset.paletteEco === currentPaletteEco))
+  }
+}
+
+function setPaletteEcoFilter(eco: AssemblyEcoFilter) {
+  currentPaletteEco = eco
+  syncPaletteEcoButtons()
+  renderPalette()
+}
+
 function setPaletteTab(tab: PaletteTab) {
   currentPaletteTab = tab
+  currentPaletteEco = 'all'
   for (const b of document.querySelectorAll<HTMLButtonElement>('[data-ptab]')) {
     b.setAttribute('aria-pressed', String(b.dataset.ptab === currentPaletteTab))
   }
+  syncPaletteEcoButtons()
   renderPalette()
 }
 
 function renderPalette() {
   syncTreeLibBadge()
   const kw = byId<HTMLInputElement>('as-palette-search').value.trim().toLowerCase()
-  const raw = buildPaletteEntries(currentPaletteTab)
+  const raw = currentPaletteEco === 'all'
+    ? buildPaletteEntries(currentPaletteTab)
+    : buildAllPaletteEntries().filter(e => e.ecoCategory === currentPaletteEco)
   activePaletteEntries = kw
-    ? raw.filter(e => e.name.toLowerCase().includes(kw) || e.subtitle.toLowerCase().includes(kw) || e.group.toLowerCase().includes(kw))
+    ? raw.filter(e =>
+        e.name.toLowerCase().includes(kw)
+        || e.subtitle.toLowerCase().includes(kw)
+        || e.group.toLowerCase().includes(kw)
+        || matchesEcoKw(e.ecoCategory, kw))
     : raw
   const listEl = byId('as-palette-list')
   if (!activePaletteEntries.length) {
-    listEl.innerHTML = currentPaletteTab === 'mine' && !kw
-      ? '<div class="as-empty-sel">树木工作台暂未保存自定义预设。<br>在树木工作台点「★ 保存预设」或「保存替换默认预设」后，将自动实时同步到这里。<br><a class="as-empty-cta" href="./broadleaf.html">→ 去树木工作台制作预设</a></div>'
-      : '<div class="as-empty-sel">没有匹配的资产，试试清空搜索词或切换分类。</div>'
+    if (currentPaletteEco === 'vine' && !kw) {
+      listEl.innerHTML = '<div class="as-empty-sel">暂无藤蔓预设（可通过自定义导入或后续藤蔓算法添加）。</div>'
+    } else if (currentPaletteTab === 'mine' && currentPaletteEco === 'all' && !kw) {
+      listEl.innerHTML = '<div class="as-empty-sel">树木工作台暂未保存自定义预设。<br>在树木工作台点「★ 保存预设」或「保存替换默认预设」后，将自动实时同步到这里。<br><a class="as-empty-cta" href="./broadleaf.html">→ 去树木工作台制作预设</a></div>'
+    } else {
+      listEl.innerHTML = '<div class="as-empty-sel">没有匹配的资产，试试清空搜索词或切换分类。</div>'
+    }
     return
   }
   let html = ''
@@ -1839,13 +2704,16 @@ byId('as-palette-list').addEventListener('click', ev => {
 for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-ptab]')) {
   btn.onclick = () => setPaletteTab(btn.dataset.ptab as PaletteTab)
 }
+for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-palette-eco]')) {
+  btn.onclick = () => setPaletteEcoFilter((btn.dataset.paletteEco as AssemblyEcoFilter) || 'all')
+}
 byId<HTMLInputElement>('as-palette-search').oninput = renderPalette
 
 async function syncExternalAssetLibraries(announce = false) {
   await Promise.all([presetStore.reload(), treeDefaults.reload(), rockDefaults.reload()])
   renderPalette()
   if (announce) {
-    message(`已同步树木/石头资产库：我的预设 ${presetStore.list().length} 项 · 已改默认 ${treeDefaults.listIds().length + rockDefaults.listIds().length} 项`)
+    message(`已同步树木/石头/粘土资产库：我的预设 ${presetStore.list().length} 项 · 已改默认 ${treeDefaults.listIds().length + rockDefaults.listIds().length} 项`)
   }
 }
 
@@ -1893,22 +2761,63 @@ function refreshSceneCapture(forceName = false) {
   if (activeSaved) owBtn.textContent = `覆盖「${activeSaved.name.slice(0, 8)}」`
 }
 
+function getBuiltInCaseEco(c: BuiltInAssemblyCase): AssemblyEcoFilter[] {
+  if (c.ecoCategories?.length) return c.ecoCategories
+  const cached = builtInCaseEcoCache.get(c.id)
+  if (cached) return cached
+  const cats = inferAssemblyCaseEcoCategories(c.build(), c.id)
+  builtInCaseEcoCache.set(c.id, cats)
+  return cats
+}
+
+function getSavedSceneEco(s: SavedAssemblyScene): AssemblyEcoFilter[] {
+  const cached = savedSceneEcoCache.get(s.scene)
+  if (cached) return cached
+  const cats = inferAssemblyCaseEcoCategories(s.scene)
+  savedSceneEcoCache.set(s.scene, cats)
+  return cats
+}
+
+function renderEcoBadgesHtml(cats: AssemblyEcoFilter[]): string {
+  const nonAll = cats.filter((c): c is Exclude<AssemblyEcoFilter, 'all'> => c !== 'all')
+  if (!nonAll.length) return ''
+  return `<div class="as-case-eco-badges">${nonAll.map(c => `<span class="as-case-eco-badge">${esc(getEcoFilterIcon(c))} ${esc(getEcoFilterLabel(c))}</span>`).join('')}</div>`
+}
+
 function renderCasesGrid() {
   syncCasesBadge()
   const gridEl = byId('as-cases-grid')
   const emptyEl = byId('as-cases-empty')
   const saveBox = byId('as-save-box')
+  const kw = (document.getElementById('as-cases-search') as HTMLInputElement | null)?.value.trim().toLowerCase() ?? ''
   saveBox.hidden = currentCasesTab === 'builtin'
 
   if (currentCasesTab === 'builtin') {
-    emptyEl.hidden = true
-    gridEl.innerHTML = builtInAssemblyCases.map(c => {
+    const filtered = builtInAssemblyCases.filter(c => {
+      const cats = getBuiltInCaseEco(c)
+      const ecoOk = currentCaseEco === 'all' || cats.includes(currentCaseEco)
+      if (!ecoOk) return false
+      if (!kw) return true
+      return c.name.toLowerCase().includes(kw)
+        || c.subtitle.toLowerCase().includes(kw)
+        || c.tag.toLowerCase().includes(kw)
+        || cats.some(ec => ec !== 'all' && matchesEcoKw(ec, kw))
+    })
+    emptyEl.hidden = filtered.length > 0
+    if (!filtered.length) {
+      emptyEl.innerHTML = '没有匹配的参考案例，试试清空搜索词或切换生态分类。'
+      gridEl.innerHTML = ''
+      return
+    }
+    gridEl.innerHTML = filtered.map(c => {
       const act = c.id === activeBuiltInCaseId ? 'is-active' : ''
-      const thumbUrl = `./showcases/scene-${c.id}.jpg`
+      const thumbUrl = c.thumbnail || ''
+      const cats = getBuiltInCaseEco(c)
       return `<article class="pl-card ${act}" data-builtin-case="${esc(c.id)}">
         <div class="pl-card-thumb">
           <div class="pl-card-noimg">❖</div>
-          <img src="${thumbUrl}" alt="${esc(c.name)}" loading="lazy" style="position:absolute;inset:0" onerror="this.remove()">
+          ${thumbUrl ? `<img src="${esc(thumbUrl)}" alt="${esc(c.name)}" loading="lazy" style="position:absolute;inset:0" onerror="this.remove()">` : ''}
+          ${renderEcoBadgesHtml(cats)}
           <span class="pl-card-tag">${esc(c.tag)}</span>
         </div>
         <div class="pl-card-body">
@@ -1925,17 +2834,31 @@ function renderCasesGrid() {
   }
 
   const saved = sceneStore.list()
-  emptyEl.hidden = saved.length > 0
-  if (!saved.length) {
+  const filteredSaved = saved.filter(s => {
+    const cats = getSavedSceneEco(s)
+    const ecoOk = currentCaseEco === 'all' || cats.includes(currentCaseEco)
+    if (!ecoOk) return false
+    if (!kw) return true
+    return s.name.toLowerCase().includes(kw)
+      || s.description.toLowerCase().includes(kw)
+      || cats.some(ec => ec !== 'all' && matchesEcoKw(ec, kw))
+  })
+  emptyEl.hidden = filteredSaved.length > 0
+  if (!filteredSaved.length) {
+    emptyEl.innerHTML = saved.length
+      ? '没有匹配的已保存场景，试试清空搜索词或切换生态分类。'
+      : '还没有保存的场景案例。<br>摆好树木花草石头后，点击上方「★ 保存为新案例」即可永久保存到本地。'
     gridEl.innerHTML = ''
     return
   }
-  gridEl.innerHTML = saved.map(s => {
+  gridEl.innerHTML = filteredSaved.map(s => {
     const act = s.id === activeSavedSceneId ? 'is-active' : ''
     const isConf = confirmDeleteSceneId === s.id
+    const cats = getSavedSceneEco(s)
     return `<article class="pl-card ${act}" data-saved-scene="${esc(s.id)}">
       <div class="pl-card-thumb">
         ${s.thumbnail ? `<img src="${s.thumbnail}" alt="${esc(s.name)}" loading="lazy">` : '<div class="pl-card-noimg">❖</div>'}
+        ${renderEcoBadgesHtml(cats)}
         <span class="pl-card-tag">${s.itemCount} 资产</span>
       </div>
       <div class="pl-card-body">
@@ -1958,15 +2881,13 @@ function openCasesDrawer(tab: CasesTab, focusName = false) {
     b.setAttribute('aria-pressed', String(b.dataset.ctab === currentCasesTab))
   }
   casesDrawer.hidden = false
-  if (tab === 'mine') {
-    refreshSceneCapture(true)
-    if (focusName) {
-      const inp = byId<HTMLInputElement>('as-cap-name')
-      inp.focus()
-      inp.select()
-    }
-  }
+  if (tab === 'mine') refreshSceneCapture(true)
   renderCasesGrid()
+  if (tab === 'mine' && focusName) {
+    const inp = byId<HTMLInputElement>('as-cap-name')
+    inp.focus()
+    inp.select()
+  }
 }
 
 function closeCasesDrawer() {
@@ -1975,9 +2896,9 @@ function closeCasesDrawer() {
   if (confirmDeleteTimer) { clearTimeout(confirmDeleteTimer); confirmDeleteTimer = undefined }
 }
 
-async function loadBuiltInCase(id: string) {
+async function loadBuiltInCase(id: string): Promise<boolean> {
   const entry = getBuiltInAssemblyCase(id)
-  if (!entry) return
+  if (!entry) return false
   clearHistory()
   userDirty = false
   ownedBridgeSessionIds.clear()
@@ -1993,6 +2914,30 @@ async function loadBuiltInCase(id: string) {
   await rebuildAllItems(true)
   renderCasesGrid()
   message(`已加载「${entry.name}」（共 ${sceneSpec.items.length} 个独立可编辑资产）`)
+  return true
+}
+
+async function hydratePortableGlbPayloads(scene: AssemblySceneSpec): Promise<AssemblySceneSpec> {
+  const cloned = cloneJson(scene)
+  for (const item of cloned.items) {
+    if (item.kind !== 'glb-host') continue
+    const spec = item.payload as GlbHostSpec
+    if (!spec.glbBase64) {
+      const b64 = await exportGlbHostBase64(spec.assetKey)
+      if (b64) spec.glbBase64 = b64
+    }
+  }
+  return cloned
+}
+
+async function restoreInlineGlbPayloads(scene: AssemblySceneSpec): Promise<void> {
+  for (const item of scene.items) {
+    if (item.kind !== 'glb-host') continue
+    const spec = item.payload as GlbHostSpec
+    if (spec.glbBase64) {
+      await importGlbHostBase64(spec.assetKey, spec.filename, spec.glbBase64)
+    }
+  }
 }
 
 async function saveCurrentSceneAsNew(customName?: string) {
@@ -2000,13 +2945,14 @@ async function saveCurrentSceneAsNew(customName?: string) {
   let totalTris = 0
   for (const inst of instances.values()) totalTris += inst.triangles
   const thumb = viewport ? viewport.snapshotDataUrl('image/jpeg', 320, 220) : ''
+  const portable = await hydratePortableGlbPayloads(sceneSpec)
   const saved = await sceneStore.saveNew({
     name,
     description: sceneSpec.description,
     itemCount: sceneSpec.items.length,
     triangles: totalTris,
     thumbnail: thumb,
-    scene: sceneSpec,
+    scene: portable,
   })
   sceneSpec.name = saved.name
   activeSavedSceneId = saved.id
@@ -2022,13 +2968,14 @@ async function overwriteSavedScene(id: string, customName?: string) {
   let totalTris = 0
   for (const inst of instances.values()) totalTris += inst.triangles
   const thumb = viewport ? viewport.snapshotDataUrl('image/jpeg', 320, 220) : ''
+  const portable = await hydratePortableGlbPayloads(sceneSpec)
   const updated = await sceneStore.overwrite(id, {
     name: customName,
     description: sceneSpec.description,
     itemCount: sceneSpec.items.length,
     triangles: totalTris,
     thumbnail: thumb,
-    scene: sceneSpec,
+    scene: portable,
   })
   sceneSpec.name = updated.name
   activeSavedSceneId = updated.id
@@ -2111,6 +3058,7 @@ const bindTransformNumber = (id: string, apply: (item: AssemblyItem, val: number
     beginGestureUndo()
     apply(item, v)
     applyItemTransform(inst.wrapper, item)
+    syncAttachedVinesTransform(item.id)
     viewport?.refreshSelectionBox()
     viewport?.refreshShadows()
     syncSelectedTransformInputs()
@@ -2147,6 +3095,7 @@ byId<HTMLInputElement>('as-ry-range').oninput = ev => {
   beginGestureUndo()
   item.rotation[1] = Number((ev.target as HTMLInputElement).value)
   applyItemTransform(inst.wrapper, item)
+  syncAttachedVinesTransform(item.id)
   viewport?.refreshSelectionBox()
   viewport?.refreshShadows()
   syncSelectedTransformInputs()
@@ -2161,6 +3110,7 @@ byId<HTMLInputElement>('as-scale-range').oninput = ev => {
   const s = Math.max(0.05, Number((ev.target as HTMLInputElement).value))
   item.scale = [s, s, s]
   applyItemTransform(inst.wrapper, item)
+  syncAttachedVinesTransform(item.id)
   viewport?.refreshSelectionBox()
   viewport?.refreshShadows()
   syncSelectedTransformInputs()
@@ -2187,6 +3137,7 @@ byId('as-pos-zero').onclick = () => {
   pushUndo()
   item.position = [0, 0, 0]
   applyItemTransform(inst.wrapper, item)
+  syncAttachedVinesTransform(item.id)
   viewport?.refreshSelectionBox()
   viewport?.refreshShadows()
   syncSelectedTransformInputs()
@@ -2198,6 +3149,7 @@ byId('as-rot-45').onclick = () => {
   pushUndo()
   item.rotation[1] = Number((((item.rotation[1] + 45 + 180) % 360 + 360) % 360 - 180).toFixed(1))
   applyItemTransform(inst.wrapper, item)
+  syncAttachedVinesTransform(item.id)
   viewport?.refreshSelectionBox()
   viewport?.refreshShadows()
   syncSelectedTransformInputs()
@@ -2209,6 +3161,7 @@ byId('as-rot-rand').onclick = () => {
   pushUndo()
   item.rotation[1] = Math.round(Math.random() * 360 - 180)
   applyItemTransform(inst.wrapper, item)
+  syncAttachedVinesTransform(item.id)
   viewport?.refreshSelectionBox()
   viewport?.refreshShadows()
   syncSelectedTransformInputs()
@@ -2220,6 +3173,7 @@ byId('as-rot-zero').onclick = () => {
   pushUndo()
   item.rotation = [0, 0, 0]
   applyItemTransform(inst.wrapper, item)
+  syncAttachedVinesTransform(item.id)
   viewport?.refreshSelectionBox()
   viewport?.refreshShadows()
   syncSelectedTransformInputs()
@@ -2239,6 +3193,7 @@ byId<HTMLSelectElement>('as-bark-style').onchange = async ev => {
   if (style === 'default') delete payload.trunk.barkStyle
   else payload.trunk.barkStyle = style
   await mountSingleItem(item)
+  await remountAttachedVines(item.id)
   viewport?.refreshShadows()
   selectItem(item.id)
 }
@@ -2258,6 +3213,7 @@ async function applyRockC2Patch(id: string | undefined, patch: Partial<PolyCRock
   }
   item.payload = next
   await mountSingleItem(item)
+  await remountAttachedVines(item.id)
   viewport?.refreshShadows()
   if (selectedId === id) selectItem(item.id)
   else renderHierarchy()
@@ -2292,6 +3248,286 @@ for (const [inputId, outId, field] of [
   }
 }
 
+async function applyClayPatch(
+  id: string | undefined,
+  patch: Partial<Pick<ClayAssetSpec, 'archetype' | 'seed' | 'scale'>>,
+  recordUndo = true,
+): Promise<boolean> {
+  if (!id) return false
+  const item = sceneSpec.items.find(x => x.id === id)
+  if (!item || item.kind !== 'clay' || item.locked) return false
+  if (recordUndo) pushUndo()
+  const prev = parseClaySpec(item.payload as ClayAssetSpec)
+  const switchingArchetype = Boolean(patch.archetype && patch.archetype !== prev.archetype)
+  const base = switchingArchetype && patch.archetype
+    ? defaultClaySpec(patch.archetype)
+    : prev
+  const prevDefaultScale = getClayPreset(prev.archetype).defaultSpec.scale
+  const carryScale = switchingArchetype && Math.abs(prev.scale - prevDefaultScale) > 1e-4
+  const next = parseClaySpec({
+    ...base,
+    ...(patch.seed !== undefined ? { seed: patch.seed } : {}),
+    ...(patch.scale !== undefined ? { scale: patch.scale } : (carryScale ? { scale: prev.scale } : {})),
+  })
+  if (switchingArchetype) {
+    const prevName = getClayPreset(prev.archetype).name
+    const nextName = getClayPreset(next.archetype).name
+    if (item.name === prevName) item.name = nextName
+  }
+  item.payload = next
+  await mountSingleItem(item)
+  await remountAttachedVines(item.id)
+  viewport?.refreshShadows()
+  if (selectedId === id) selectItem(item.id)
+  else renderHierarchy()
+  return true
+}
+
+function openItemInClayStudio(id?: string): boolean {
+  const targetId = id ?? selectedId
+  const item = targetId ? sceneSpec.items.find(x => x.id === targetId) : undefined
+  if (!item || item.kind !== 'clay') {
+    message('请先选中一个粘土资产再前往粘土工作台打开', true)
+    return false
+  }
+  const cs = parseClaySpec(item.payload as ClayAssetSpec)
+  intentionalNavigation = true
+  activityLog.action(`前往粘土工作台打开「${item.name}」`, { itemId: item.id, archetype: cs.archetype, seed: cs.seed }, 'scene')
+  location.href = `./clay.html?preset=${encodeURIComponent(cs.archetype)}&seed=${encodeURIComponent(String(cs.seed))}&scale=${encodeURIComponent(String(cs.scale))}`
+  return true
+}
+
+byId<HTMLSelectElement>('as-clay-archetype').onchange = ev => {
+  const nextArch = (ev.target as HTMLSelectElement).value
+  if (isClayArchetype(nextArch)) {
+    void applyClayPatch(selectedId, { archetype: nextArch })
+  }
+}
+byId<HTMLInputElement>('as-clay-seed').onchange = ev => {
+  const v = Math.max(1, Math.round(Number((ev.target as HTMLInputElement).value) || 1))
+  void applyClayPatch(selectedId, { seed: v })
+}
+byId<HTMLButtonElement>('as-clay-reseed').onclick = () => {
+  void reseedSelectedItem()
+}
+{
+  const clayScaleInp = byId<HTMLInputElement>('as-clay-scale')
+  clayScaleInp.oninput = () => {
+    byId('as-clay-scale-out').textContent = `${Number(clayScaleInp.value).toFixed(2)}×`
+  }
+  clayScaleInp.onchange = () => {
+    void applyClayPatch(selectedId, { scale: Number(clayScaleInp.value) })
+  }
+}
+byId<HTMLButtonElement>('as-act-open-clay').onclick = () => {
+  openItemInClayStudio(selectedId)
+}
+
+async function setItemHost(id: string, nextHostId: string | null | undefined): Promise<boolean> {
+  const item = sceneSpec.items.find(x => x.id === id)
+  if (!item || !isVineItem(item)) return false
+  const cleanHostId = typeof nextHostId === 'string' && nextHostId.trim() ? nextHostId.trim() : undefined
+  const hostItem = cleanHostId ? sceneSpec.items.find(x => x.id === cleanHostId && x.id !== id && isEligibleVineHost(x)) : undefined
+  if (cleanHostId && !hostItem) return false
+  pushUndo()
+  if (hostItem) {
+    item.hostItemId = hostItem.id
+    item.position = [...hostItem.position]
+    item.rotation = [...hostItem.rotation]
+    item.scale = [...hostItem.scale]
+    item.payload.vine = { ...(item.payload.vine ?? defaultVine), hostKind: 'none', paths: [] }
+  } else {
+    bakeResolvedVinePathsIfEmpty(item)
+    delete item.hostItemId
+    if (item.payload.vine) item.payload.vine.hostKind = 'none'
+  }
+  await mountSingleItem(item)
+  viewport?.refreshShadows()
+  if (viewport?.isVineEditMode() && vineEditItemId === item.id) {
+    setSceneVineEditMode(true, item.id)
+  } else {
+    selectItem(item.id)
+  }
+  return true
+}
+
+byId<HTMLButtonElement>('as-host-add-vine-btn').onclick = async () => {
+  const host = selectedId ? sceneSpec.items.find(x => x.id === selectedId && isEligibleVineHost(x)) : undefined
+  if (!host) return
+  const vineSpec = presetSpec('vine-mixed-creeper')
+  vineSpec.vine = { ...(vineSpec.vine ?? defaultVine), hostKind: 'none', paths: [] }
+  const vineItem = createTreeItem(vineSpec, {
+    name: `${host.name} · 攀爬藤蔓`,
+    category: 'vine',
+    hostItemId: host.id,
+    position: [...host.position],
+    rotation: [...host.rotation],
+    scale: [...host.scale],
+  })
+  await addAssetItem(vineItem, [...host.position])
+}
+
+byId<HTMLSelectElement>('as-vine-host-select').onchange = ev => {
+  if (!selectedId) return
+  void setItemHost(selectedId, (ev.target as HTMLSelectElement).value || null)
+}
+
+byId<HTMLButtonElement>('as-vine-edit-toggle').onclick = () => {
+  if (!selectedId) return
+  const next = !(viewport?.isVineEditMode() && vineEditItemId === selectedId)
+  setSceneVineEditMode(next, selectedId)
+}
+
+document.querySelector<HTMLButtonElement>('#as-vine-edit-controls [data-vine-tool="select"]')?.addEventListener('click', () => {
+  viewport?.setVineEditTool('select')
+  if (selectedId) {
+    const item = sceneSpec.items.find(x => x.id === selectedId)
+    if (item) syncVineControlsUi(item)
+  }
+})
+document.querySelector<HTMLButtonElement>('#as-vine-edit-controls [data-vine-tool="add"]')?.addEventListener('click', () => {
+  viewport?.setVineEditTool('add')
+  if (selectedId) {
+    const item = sceneSpec.items.find(x => x.id === selectedId)
+    if (item) syncVineControlsUi(item)
+  }
+})
+function deleteSelectedSceneVinePoint(): boolean {
+  const item = vineEditItemId ? sceneSpec.items.find(x => x.id === vineEditItemId) : undefined
+  if (!item || !isVineItem(item)) return false
+  const inst = instances.get(item.id)
+  const resolved = inst?.lod0Group.userData.resolvedVinePaths as VinePathSpec[] | undefined
+  const base = materializeVinePaths(item.payload, resolved)
+  ensureSceneVineSelection(base)
+  if (vineEditStrandId === undefined) return false
+  const res = deleteVineControlPoint(base, vineEditStrandId, vineEditPointIdx)
+  if (!res.deleted) {
+    if (res.reason) message(res.reason, true)
+    return false
+  }
+  pushUndo()
+  const strand = res.paths.find(p => p.id === vineEditStrandId)
+  if (strand) vineEditPointIdx = Math.min(vineEditPointIdx, Math.max(0, strand.controlPoints.length - 1))
+  const nextSpec: TreeSpec = {
+    ...item.payload,
+    vine: { ...(item.payload.vine ?? defaultVine), paths: res.paths },
+  }
+  void remeshOrRemountSceneVine(item, nextSpec)
+  return true
+}
+
+byId<HTMLButtonElement>('as-vine-del-pt').onclick = () => { deleteSelectedSceneVinePoint() }
+byId<HTMLButtonElement>('as-vine-prev').onclick = () => {
+  const item = vineEditItemId ? sceneSpec.items.find(x => x.id === vineEditItemId) : undefined
+  if (!item || !isVineItem(item)) return
+  const paths = getActiveSceneVinePaths(item)
+  if (!paths.length) return
+  ensureSceneVineSelection(paths)
+  const idx = paths.findIndex(p => p.id === vineEditStrandId)
+  const nextIdx = idx < 0 ? 0 : (idx - 1 + paths.length) % paths.length
+  vineEditStrandId = paths[nextIdx].id
+  vineEditPointIdx = Math.min(vineEditPointIdx, Math.max(0, paths[nextIdx].controlPoints.length - 1))
+  updateVineEditOverlayForActiveItem()
+}
+byId<HTMLButtonElement>('as-vine-next').onclick = () => {
+  const item = vineEditItemId ? sceneSpec.items.find(x => x.id === vineEditItemId) : undefined
+  if (!item || !isVineItem(item)) return
+  const paths = getActiveSceneVinePaths(item)
+  if (!paths.length) return
+  ensureSceneVineSelection(paths)
+  const idx = paths.findIndex(p => p.id === vineEditStrandId)
+  const nextIdx = idx < 0 ? 0 : (idx + 1) % paths.length
+  vineEditStrandId = paths[nextIdx].id
+  vineEditPointIdx = Math.min(vineEditPointIdx, Math.max(0, paths[nextIdx].controlPoints.length - 1))
+  updateVineEditOverlayForActiveItem()
+}
+byId<HTMLButtonElement>('as-vine-add-strand').onclick = () => {
+  const item = vineEditItemId ? sceneSpec.items.find(x => x.id === vineEditItemId) : undefined
+  if (!item || !isVineItem(item)) return
+  const inst = instances.get(item.id)
+  const resolved = inst?.lod0Group.userData.resolvedVinePaths as VinePathSpec[] | undefined
+  pushUndo()
+  const base = materializeVinePaths(item.payload, resolved)
+  const hostInst = item.hostItemId ? instances.get(item.hostItemId) : undefined
+  const hostIndex = hostInst
+    ? buildHostMeshIndexFromObject(hostInst.lod0Group, composeItemMatrix(item).invert())
+    : undefined
+  const res = addVineStrand(base, hostIndex, item.payload.seed + base.length * 97)
+  vineEditStrandId = res.newStrandId
+  vineEditPointIdx = 0
+  const nextSpec: TreeSpec = {
+    ...item.payload,
+    vine: { ...(item.payload.vine ?? defaultVine), paths: res.paths },
+  }
+  void remeshOrRemountSceneVine(item, nextSpec)
+}
+byId<HTMLButtonElement>('as-vine-del-strand').onclick = () => {
+  const item = vineEditItemId ? sceneSpec.items.find(x => x.id === vineEditItemId) : undefined
+  if (!item || !isVineItem(item)) return
+  const inst = instances.get(item.id)
+  const resolved = inst?.lod0Group.userData.resolvedVinePaths as VinePathSpec[] | undefined
+  const base = materializeVinePaths(item.payload, resolved)
+  ensureSceneVineSelection(base)
+  if (vineEditStrandId === undefined) return
+  const res = removeVineStrand(base, vineEditStrandId)
+  if (!res.deleted) {
+    if (res.reason) message(res.reason, true)
+    return
+  }
+  pushUndo()
+  vineEditStrandId = res.paths[0]?.id
+  vineEditPointIdx = 0
+  const nextSpec: TreeSpec = {
+    ...item.payload,
+    vine: { ...(item.payload.vine ?? defaultVine), paths: res.paths },
+  }
+  void remeshOrRemountSceneVine(item, nextSpec)
+}
+byId<HTMLButtonElement>('as-vine-reset-paths').onclick = () => {
+  const item = vineEditItemId ? sceneSpec.items.find(x => x.id === vineEditItemId) : undefined
+  if (!item || !isVineItem(item) || !item.payload.vine?.paths?.length) return
+  pushUndo()
+  vineEditStrandId = undefined
+  vineEditPointIdx = 0
+  const nextSpec: TreeSpec = {
+    ...item.payload,
+    vine: { ...(item.payload.vine ?? defaultVine), paths: [] },
+  }
+  void remeshOrRemountSceneVine(item, nextSpec)
+}
+
+for (const [slId, outId, key, digits] of [
+  ['as-vine-sparsity', 'as-vine-sparsity-out', 'leafSparsity', 2],
+  ['as-vine-wrap', 'as-vine-wrap-out', 'wrapTightness', 2],
+  ['as-vine-radius', 'as-vine-radius-out', 'stemRadius', 3],
+  ['as-vine-flower', 'as-vine-flower-out', 'flowerDensity', 2],
+] as const) {
+  const inp = byId<HTMLInputElement>(slId)
+  inp.oninput = () => {
+    const item = selectedId ? sceneSpec.items.find(x => x.id === selectedId) : undefined
+    if (!item || !isVineItem(item)) return
+    beginGestureUndo()
+    const v = Number(inp.value)
+    byId(outId).textContent = v.toFixed(digits)
+    const nextSpec: TreeSpec = {
+      ...item.payload,
+      vine: { ...(item.payload.vine ?? defaultVine), [key]: v },
+    }
+    void remeshOrRemountSceneVine(item, nextSpec)
+  }
+  inp.onchange = () => {
+    if (selectedId) commitGestureUndo()
+  }
+}
+byId<HTMLInputElement>('as-vine-seed').onchange = ev => {
+  const item = selectedId ? sceneSpec.items.find(x => x.id === selectedId) : undefined
+  if (!item || !isVineItem(item)) return
+  pushUndo()
+  const nextSeed = Math.max(0, Math.round(Number((ev.target as HTMLInputElement).value) || 0))
+  const nextSpec: TreeSpec = { ...item.payload, seed: nextSeed }
+  void remeshOrRemountSceneVine(item, nextSpec)
+}
+
 // Hierarchy click handling
 byId('as-hier-list').addEventListener('click', ev => {
   const target = ev.target as HTMLElement
@@ -2304,6 +3540,8 @@ byId('as-hier-list').addEventListener('click', ev => {
     if (!item) return
     if (act === 'edit-tree') {
       void openItemInTreeStudio(id)
+    } else if (act === 'open-clay') {
+      openItemInClayStudio(id)
     } else if (act === 'vis') {
       pushUndo()
       item.visible = !item.visible
@@ -2391,6 +3629,17 @@ byId('as-cases-close').onclick = closeCasesDrawer
 for (const b of casesDrawer.querySelectorAll<HTMLButtonElement>('[data-ctab]')) {
   b.onclick = () => openCasesDrawer(b.dataset.ctab as CasesTab)
 }
+const casesSearchInput = document.getElementById('as-cases-search') as HTMLInputElement | null
+if (casesSearchInput) casesSearchInput.oninput = renderCasesGrid
+for (const b of casesDrawer.querySelectorAll<HTMLButtonElement>('[data-case-eco]')) {
+  b.onclick = () => {
+    currentCaseEco = (b.dataset.caseEco as AssemblyEcoFilter) || 'all'
+    for (const btn of casesDrawer.querySelectorAll<HTMLButtonElement>('[data-case-eco]')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.caseEco === currentCaseEco))
+    }
+    renderCasesGrid()
+  }
+}
 byId('as-cap-refresh').onclick = () => { refreshSceneCapture(false); message('已按当前视角刷新封面') }
 byId('as-save-new').onclick = () => { void saveCurrentSceneAsNew().catch(e => message(e, true)) }
 byId('as-save-overwrite').onclick = () => {
@@ -2462,6 +3711,7 @@ async function loadSavedSceneById(id: string): Promise<boolean> {
   ownedBridgeSessionIds.clear()
   lastBridgeUndoSessionId = undefined
   sceneSpec = parseAssemblyScene(cloneJson(saved.scene))
+  await restoreInlineGlbPayloads(sceneSpec)
   selectedId = undefined
   activeBuiltInCaseId = undefined
   activeSavedSceneId = saved.id
@@ -2526,8 +3776,9 @@ function dataUrlToBlob(dataUrl: string): Blob {
 
 const safeFileSlug = () => (sceneSpec.name || 'assembly-scene').replace(/[^\w\u4e00-\u9fa5-]+/g, '_')
 
-byId('as-json-btn').onclick = () => {
-  const blob = new Blob([JSON.stringify(sceneSpec, null, 2)], { type: 'application/json' })
+byId('as-json-btn').onclick = async () => {
+  const portable = await hydratePortableGlbPayloads(sceneSpec)
+  const blob = new Blob([JSON.stringify(portable, null, 2)], { type: 'application/json' })
   downloadBlob(blob, `${safeFileSlug()}.scene.json`)
   message(`已保存组装场景 JSON（${sceneSpec.items.length} 个资产）`)
 }
@@ -2540,6 +3791,7 @@ const handleJsonFile = async (file: File) => {
       ownedBridgeSessionIds.clear()
       lastBridgeUndoSessionId = undefined
       sceneSpec = parsed.scene
+      await restoreInlineGlbPayloads(sceneSpec)
       selectedId = undefined
       activeBuiltInCaseId = undefined
       activeSavedSceneId = undefined
@@ -2553,10 +3805,60 @@ const handleJsonFile = async (file: File) => {
   }
 }
 
+async function importAssemblyGlbHostBuffer(
+  buf: ArrayBuffer,
+  filename: string,
+  opts?: { autoAttachVine?: boolean },
+): Promise<{ hostId: string; vineId?: string }> {
+  if (buf.byteLength > MAX_GLB_HOST_BYTES) {
+    throw new Error(`宿主模型体积超过限制（最大 ${Math.round(MAX_GLB_HOST_BYTES / (1024 * 1024))} MB）`)
+  }
+  const validated = await parseHostGlbArrayBuffer(buf, filename, { targetHeight: 2.8 })
+  validated.group.traverse(o => {
+    if (o instanceof Mesh) o.geometry?.dispose()
+  })
+  const baseName = filename.replace(/\.(glb|gltf)$/i, '').slice(0, 48) || 'GLB宿主'
+  const assetKey = `glb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+  await putGlbHostBinary(assetKey, filename, buf)
+  const hostTemplate = createGlbHostItem({
+    version: 1,
+    name: baseName,
+    filename,
+    assetKey,
+    byteLength: buf.byteLength,
+    normalizeHeight: 2.8,
+  }, {
+    name: baseName,
+    category: 'scene',
+  })
+  const hostId = await addAssetItem(hostTemplate)
+  let vineId: string | undefined
+  if (opts?.autoAttachVine) {
+    const host = sceneSpec.items.find(x => x.id === hostId)
+    if (host) {
+      const vineSpec = presetSpec('vine-mixed-creeper')
+      vineSpec.vine = { ...(vineSpec.vine ?? defaultVine), hostKind: 'none', paths: [] }
+      const vineItem = createTreeItem(vineSpec, {
+        name: `${baseName} · 攀爬藤蔓`,
+        category: 'vine',
+        hostItemId: hostId,
+        position: [...host.position],
+        rotation: [...host.rotation],
+        scale: [...host.scale],
+      })
+      vineId = await addAssetItem(vineItem, [...host.position])
+    }
+  }
+  message(`已导入宿主「${filename}」（点击左侧「藤蔓」资产可自动附着攀爬）`)
+  return { hostId, vineId }
+}
+
 const sceneFileInput = byId<HTMLInputElement>('as-scene-file')
 const assetFileInput = byId<HTMLInputElement>('as-asset-file')
+const glbHostFileInput = byId<HTMLInputElement>('as-glb-host-file')
 byId('as-import-btn').onclick = () => sceneFileInput.click()
 byId('as-import-asset-btn').onclick = () => assetFileInput.click()
+byId('as-import-glb-host-btn').onclick = () => glbHostFileInput.click()
 sceneFileInput.onchange = async () => {
   const f = sceneFileInput.files?.[0]
   if (f) await handleJsonFile(f)
@@ -2566,6 +3868,21 @@ assetFileInput.onchange = async () => {
   const f = assetFileInput.files?.[0]
   if (f) await handleJsonFile(f)
   assetFileInput.value = ''
+}
+glbHostFileInput.onchange = async () => {
+  const f = glbHostFileInput.files?.[0]
+  if (!f) return
+  try {
+    if (f.size > MAX_GLB_HOST_BYTES) {
+      throw new Error(`宿主模型体积超过限制（最大 ${Math.round(MAX_GLB_HOST_BYTES / (1024 * 1024))} MB）`)
+    }
+    const buf = await f.arrayBuffer()
+    await importAssemblyGlbHostBuffer(buf, f.name)
+  } catch (err) {
+    message(err instanceof Error ? err.message : String(err), true)
+  } finally {
+    glbHostFileInput.value = ''
+  }
 }
 
 // ---- Plant Round-Trip Editing (Scene Studio <-> Tree Studio) ---------------
@@ -2651,6 +3968,7 @@ async function applyBridgeEditToScene(update: {
 
   item.category = inferCategoryFromTree(nextSpec)
   await mountSingleItem(item)
+  await remountAttachedVines(item.id)
   viewport?.refreshShadows()
   selectItem(item.id)
   if (announce) {
@@ -2668,7 +3986,7 @@ byId('as-act-save-preset').onclick = async () => {
   const inst = instances.get(item.id)
   const kindLabelMap: Record<TreeSpec['kind'], string> = {
     broadleaf: '阔叶树', conifer: '针叶树', palm: '棕榈树', bamboo: '竹子',
-    lotus: '荷花', grass: '草丛', fern: '蕨类', flowerbed: '花丛', botanical: '风格化植物',
+    lotus: '荷花', grass: '草丛', fern: '蕨类', flowerbed: '花丛', botanical: '风格化植物', underwater: '水底植物', vine: '攀爬藤蔓',
   }
   try {
     const thumb = viewport ? viewport.snapshotDataUrl('image/jpeg', 320, 220) : ''
@@ -3017,6 +4335,7 @@ bindGlbExportPopover({
     : undefined,
   exportBlob: opts => exportGlb(viewport!.getLod0ExportRoot(), opts),
   getFilename: opts => `${safeFileSlug()}${opts.mode === 'merged' ? '-merged' : ''}.glb`,
+  getLightingPreset: () => sceneSpec.lighting,
   saveBlob: downloadBlob,
   message,
   emptyMessage: '当前组装场景为空，请先放置资产、刷草或启用地块',
@@ -3105,17 +4424,38 @@ window.addEventListener('keydown', ev => {
     }
     return
   }
-  if (code === 'KeyW' || key === 'w') { setBrushModeEnabled(false); document.querySelector<HTMLButtonElement>('[data-gizmo="translate"]')?.click() }
-  else if (code === 'KeyE' || key === 'e') { setBrushModeEnabled(false); document.querySelector<HTMLButtonElement>('[data-gizmo="rotate"]')?.click() }
-  else if (code === 'KeyR' || key === 'r') { setBrushModeEnabled(false); document.querySelector<HTMLButtonElement>('[data-gizmo="scale"]')?.click() }
-  else if (code === 'KeyG' || key === 'g') { if (!viewport?.isBrushMode()) groundSelectedItem() }
+  if (code === 'KeyV' || key === 'v') {
+    if (ev.repeat) return
+    if (viewport?.isVineEditMode()) {
+      ev.preventDefault()
+      setSceneVineEditMode(false)
+      return
+    }
+    const selItem = selectedId ? sceneSpec.items.find(x => x.id === selectedId) : undefined
+    if (isVineItem(selItem)) {
+      ev.preventDefault()
+      setSceneVineEditMode(true, selItem.id)
+      return
+    }
+  }
+  if (code === 'KeyW' || key === 'w') { setBrushModeEnabled(false); setSceneVineEditMode(false); document.querySelector<HTMLButtonElement>('[data-gizmo="translate"]')?.click() }
+  else if (code === 'KeyE' || key === 'e') { setBrushModeEnabled(false); setSceneVineEditMode(false); document.querySelector<HTMLButtonElement>('[data-gizmo="rotate"]')?.click() }
+  else if (code === 'KeyR' || key === 'r') { setBrushModeEnabled(false); setSceneVineEditMode(false); document.querySelector<HTMLButtonElement>('[data-gizmo="scale"]')?.click() }
+  else if (code === 'KeyG' || key === 'g') { if (!viewport?.isBrushMode() && !viewport?.isVineEditMode()) groundSelectedItem() }
   else if (code === 'KeyF' || key === 'f') {
     const inst = selectedId ? instances.get(selectedId) : undefined
     if (inst) viewport?.focusObject(inst.wrapper)
   } else if (code === 'Delete' || code === 'Backspace' || key === 'delete' || key === 'backspace') {
-    if (selectedId && !viewport?.isBrushMode()) { ev.preventDefault(); deleteItem(selectedId) }
+    if (viewport?.isVineEditMode()) {
+      ev.preventDefault()
+      deleteSelectedSceneVinePoint()
+    } else if (selectedId && !viewport?.isBrushMode()) {
+      ev.preventDefault(); deleteItem(selectedId)
+    }
   } else if (code === 'Escape' || key === 'escape') {
-    if (viewport?.isBrushMode()) {
+    if (viewport?.isVineEditMode()) {
+      setSceneVineEditMode(false)
+    } else if (viewport?.isBrushMode()) {
       const wasTerrain = activeBrushTool === 'terrain'
       setBrushModeEnabled(false)
       flashBrushHud(wasTerrain ? '已退出地形材质笔刷' : '已退出刷草笔刷')
@@ -3240,16 +4580,32 @@ Object.assign(window, {
     loadCase: (id: string) => loadBuiltInCase(id),
     select: (id?: string) => selectItem(id),
     openInTreeStudio: (id?: string) => openItemInTreeStudio(id),
+    openInClayStudio: (id?: string) => openItemInClayStudio(id),
+    setPaletteTab: (tab: PaletteTab) => setPaletteTab(tab),
     setGizmo: (m: GizmoMode) => { setBrushModeEnabled(false); viewport?.setGizmoMode(m) },
     groundSelected: () => groundSelectedItem(),
     duplicateSelected: () => (selectedId ? duplicateItem(selectedId) : Promise.resolve()),
-    deleteSelected: () => { if (selectedId) deleteItem(selectedId) },
+    deleteSelected: () => (selectedId ? deleteItem(selectedId) : Promise.resolve()),
+    itemBounds: (id: string) => {
+      const inst = instances.get(id)
+      if (!inst) return null
+      inst.wrapper.updateWorldMatrix(true, true)
+      const box = new Box3().setFromObject(inst.wrapper)
+      if (box.isEmpty()) return null
+      const size = box.getSize(new Vector3())
+      return {
+        min: [box.min.x, box.min.y, box.min.z],
+        max: [box.max.x, box.max.y, box.max.z],
+        size: [size.x, size.y, size.z],
+      }
+    },
     addCurated: (curatedId: string, pos?: [number, number, number]) => {
       const hit = curatedAssemblyAssets.find(c => c.id === curatedId)
       return hit ? addAssetItem(hit.create(), pos) : Promise.resolve()
     },
     syncAssetLibraries: () => syncExternalAssetLibraries(false),
-    listUserPresets: () => presetStore.list().map(p => ({ id: p.id, scope: p.scope, name: p.name, kind: p.kind, hasTextures: Boolean(p.textures && Object.keys(p.textures).length) })),
+    inferItemEcoCategory: (item: AssemblyItem) => inferAssemblyItemEcoCategory(item),
+    listUserPresets: () => presetStore.list().map(p => ({ id: p.id, scope: p.scope, name: p.name, kind: p.kind, ecoCategory: inferSavedPresetEcoCategory(p), hasTextures: Boolean(p.textures && Object.keys(p.textures).length) })),
     addPreset: async (id: string, pos?: [number, number, number]) => {
       const savedId = id.startsWith('saved:') ? id.slice(6) : id
       const saved = presetStore.get(savedId) ?? presetStore.list().find(p => p.name === id)
@@ -3276,12 +4632,30 @@ Object.assign(window, {
         const item = createRockItem(over?.spec ?? rockPresetSpec(rid), { name: rockPresets[rid].name })
         return await addAssetItem(item, pos)
       }
+      if (isClayArchetype(id)) {
+        const meta = getClayPreset(id)
+        const item = createClayItem(defaultClaySpec(id), { name: meta.name })
+        return await addAssetItem(item, pos)
+      }
+      if (id === 'wall-host') {
+        const item = createWallHostItem(defaultWallHostSpec(), { name: '风化砖石老墙', category: 'scene' })
+        return await addAssetItem(item, pos)
+      }
       const curatedHit = curatedAssemblyAssets.find(c => c.id === id)
       if (curatedHit) {
         const item = curatedHit.create()
         return await addAssetItem(item, pos)
       }
       return undefined
+    },
+    setItemHost: (id: string, hostItemId?: string | null) => setItemHost(id, hostItemId),
+    setVineEditMode: (active: boolean, itemId?: string) => setSceneVineEditMode(active, itemId),
+    vineHandleScreen: (pointIdx: number, strandId?: number) => viewport?.vineHandleScreen(pointIdx, strandId),
+    importGlbHost: async (buf: ArrayBuffer | Uint8Array, filename: string, opts?: { autoAttachVine?: boolean }) => {
+      const ab = buf instanceof Uint8Array
+        ? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer
+        : buf
+      return await importAssemblyGlbHostBuffer(ab, filename, opts)
     },
     clearScene: async () => {
       byId('as-clear-btn').click()
@@ -3305,6 +4679,7 @@ Object.assign(window, {
       if (patch.rotation) item.rotation = [...patch.rotation]
       if (patch.scale) item.scale = [...patch.scale]
       applyItemTransform(inst.wrapper, item)
+      syncAttachedVinesTransform(id)
       viewport?.refreshSelectionBox()
       viewport?.updateLods()
       viewport?.refreshShadows()
@@ -3421,6 +4796,7 @@ Object.assign(window, {
     snapshotTransparentCanvas: () => viewport?.snapshot({ transparent: true }) ?? '',
     snapshotThumb: () => viewport?.snapshotDataUrl('image/jpeg', 320, 220) ?? '',
     setItemRockC2Params: (id: string, patch: Partial<PolyCRockSpec>) => applyRockC2Patch(id, patch, true),
+    setItemClayParams: (id: string, patch: Partial<Pick<ClayAssetSpec, 'archetype' | 'seed' | 'scale'>>) => applyClayPatch(id, patch, true),
     loadSavedScene: (id: string) => loadSavedSceneById(id),
     saveScene: (name?: string) => saveCurrentSceneAsNew(name),
     savedScenes: () => sceneStore.list(),

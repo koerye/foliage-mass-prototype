@@ -11,7 +11,14 @@ import {
   type BakeResolution, type ExportFileFormat, type ExportGlbOptions,
 } from '../export-glb'
 import type { NormalMapConvention } from '../tree/wood-weld'
+import type { LightingPreset } from '../viewport'
 import { activityLog } from './activity-log'
+import {
+  BLENDER_ADDON_DOWNLOAD_URL, extractBlenderLookdevProfile, fetchBlenderBridgeStatus,
+  formatBlenderSendSuccess, installBlenderBridgeAddon, sendBlobToBlender, sendBundleToBlender,
+  updateBlenderBridgeConfig,
+  type BlenderBridgeStatus, type BlenderRenderMode, type BlenderSendOptions, type BlenderSendResult,
+} from './blender-bridge'
 import { getDesktopApi, tryDesktopSaveBundle } from './desktop-bridge'
 
 export interface GlbExportHost {
@@ -21,6 +28,8 @@ export interface GlbExportHost {
   /** Optional multi-LOD builder for one-click LOD0..LOD3 ZIP packaging. */
   exportLodGlb?: (lodLevel: 0 | 1 | 2 | 3, options: ExportGlbOptions) => Promise<Blob>
   getFilename(options: ExportGlbOptions): string
+  /** Optional active studio lighting mood so Blender Lookdev mode matches key/fill/sky lighting. */
+  getLightingPreset?: () => LightingPreset
   saveBlob(blob: Blob, filename: string): void
   message(text: unknown, error?: boolean): void
   emptyMessage?: string
@@ -121,9 +130,51 @@ export function bindGlbExportPopover(host: GlbExportHost) {
       </label>
     </div>
     <div class="glb-pop-preview" id="glb-opt-summary"></div>
+    <div class="glb-blender-bar" id="glb-blender-bar">
+      <div class="glb-blender-head">
+        <span class="bl-status-pill" id="bl-status-pill"><span class="bl-dot is-idle" aria-hidden="true"></span><span id="bl-status-text">Blender 桥接：检测中…</span></span>
+        <div class="glb-blender-mini-btns">
+          <button type="button" id="bl-refresh-btn" title="重新检测本机 Blender 实时桥接状态">↻</button>
+          <button type="button" id="bl-toggle-cfg" aria-expanded="false" title="展开/收起 Blender 桥接端口、路径与插件安装设置">⚙ 桥接设置</button>
+        </div>
+      </div>
+      <div class="bl-mode-row" role="group" aria-label="Blender 导出渲染模式">
+        <button type="button" data-bl-mode="raw" aria-pressed="false" title="纯模型与原生材质导入，不改动 Blender 材质节点、灯光和渲染设置">无添加导出</button>
+        <button type="button" data-bl-mode="lookdev" aria-pressed="true" title="自动设置 Blender 风格化材质节点（修复双面叶卡背面发黑、透光、去纸片边）与同款灯光渲染">✨ 还原渲染（材质+灯光）</button>
+      </div>
+      <div class="bl-mode-note" id="bl-mode-note">还原渲染：自动修复双面叶卡背面变暗与纸片边，并匹配资产器风格化材质、灯光与渲染设置</div>
+      <div class="glb-blender-cfg" id="bl-settings" hidden>
+        <div class="bl-cfg-grid">
+          <label><span>端口</span><input type="number" id="bl-port" min="1024" max="65535" value="27895"></label>
+          <label><span>集合名</span><input type="text" id="bl-collection" value="VegetationStudio" maxlength="64"></label>
+        </div>
+        <div class="bl-cfg-checks">
+          <label><input type="checkbox" id="bl-replace" checked> 同名资产覆盖替换</label>
+          <label><input type="checkbox" id="bl-preserve" checked> 保留已摆位姿</label>
+          <label><input type="checkbox" id="bl-frame" checked> 导入后自动聚焦</label>
+          <label><input type="checkbox" id="bl-autolaunch" checked> 未运行时自动启动</label>
+        </div>
+        <div class="bl-cfg-checks bl-lookdev-checks" id="bl-lookdev-checks">
+          <label title="将叶片/花朵/树皮/石头升级为资产器同款风格化着色节点（修复双面法线反转黑块、补透光与色块保真）"><input type="checkbox" id="bl-setup-mats" checked> 匹配风格化材质节点</label>
+          <label title="在独立集合配置资产器同款太阳主光、冷暖补光、半球天空世界、色彩管理与 EEVEE Next 渲染"><input type="checkbox" id="bl-setup-light" checked> 匹配灯光与渲染设置</label>
+          <label title="在视角接近平行于叶卡平面时柔和淡出极窄纸片穿插边"><input type="checkbox" id="bl-grazing-fade" checked> 削弱极窄纸片边</label>
+        </div>
+        <div class="bl-cfg-path">
+          <input type="text" id="bl-path" placeholder="Blender 路径（留空自动检测本机 blender.exe）">
+          <button type="button" id="bl-pick-exe" hidden title="通过系统文件选择器指定 blender.exe">浏览</button>
+          <button type="button" id="bl-save-cfg">保存</button>
+        </div>
+        <div class="bl-cfg-actions">
+          <button type="button" id="bl-install-addon" title="自动将 vegetation_studio_bridge.py 复制到 Blender 用户插件目录">安装 Blender 插件</button>
+          <a class="bl-dl-link" id="bl-download-addon" href="${BLENDER_ADDON_DOWNLOAD_URL}" download="vegetation_studio_bridge.py" title="下载单文件 Python 插件（在 Blender 偏好设置 → 插件中手动安装）">↓ 下载 .py</a>
+        </div>
+        <div class="bl-cfg-feedback" id="bl-feedback" hidden></div>
+      </div>
+    </div>
     <div class="glb-pop-foot">
       <button type="button" id="glb-pop-cancel">取消</button>
-      ${host.exportLodGlb ? '<button type="button" class="secondary" id="glb-opt-lod-zip" title="按当前导出勾选配置，一键依次构建并打包导出 LOD0~LOD3 四个 GLB 文件">📦 导出多档 LOD（ZIP）</button>' : ''}
+      ${host.exportLodGlb ? '<button type="button" class="secondary" id="glb-opt-lod-zip" title="按当前导出勾选配置，一键依次构建并打包导出 LOD0~LOD3 四个 GLB 文件">📦 多档 LOD</button>' : ''}
+      <button type="button" class="blender-btn" id="glb-opt-blender" title="按当前导出配置直接推送到 Blender 界面（已开插件则实时热推送，未运行则自动启动 Blender）"><span class="bl-dot is-idle" aria-hidden="true"></span>发到 Blender</button>
       <button type="button" class="primary" id="glb-opt-confirm">确认导出 GLB</button>
     </div>`
   document.body.append(pop)
@@ -144,7 +195,175 @@ export function bindGlbExportPopover(host: GlbExportHost) {
   const windUvCb = pop.querySelector<HTMLInputElement>('#glb-opt-wind-uv')!
   const summaryEl = pop.querySelector<HTMLElement>('#glb-opt-summary')!
   const lodZipBtn = pop.querySelector<HTMLButtonElement>('#glb-opt-lod-zip')
+  const blenderPopBtn = pop.querySelector<HTMLButtonElement>('#glb-opt-blender')
   const confirmBtn = pop.querySelector<HTMLButtonElement>('#glb-opt-confirm')!
+
+  // Blender Bridge popover elements (optional-safe for lightweight unit-test mock DOMs)
+  const blStatusPill = pop.querySelector<HTMLElement>('#bl-status-pill')
+  const blStatusText = pop.querySelector<HTMLElement>('#bl-status-text')
+  const blRefreshBtn = pop.querySelector<HTMLButtonElement>('#bl-refresh-btn')
+  const blToggleCfgBtn = pop.querySelector<HTMLButtonElement>('#bl-toggle-cfg')
+  const blSettingsEl = pop.querySelector<HTMLElement>('#bl-settings')
+  const blPortInput = pop.querySelector<HTMLInputElement>('#bl-port')
+  const blCollectionInput = pop.querySelector<HTMLInputElement>('#bl-collection')
+  const blReplaceCb = pop.querySelector<HTMLInputElement>('#bl-replace')
+  const blPreserveCb = pop.querySelector<HTMLInputElement>('#bl-preserve')
+  const blFrameCb = pop.querySelector<HTMLInputElement>('#bl-frame')
+  const blAutoLaunchCb = pop.querySelector<HTMLInputElement>('#bl-autolaunch')
+  const blModeNoteEl = pop.querySelector<HTMLElement>('#bl-mode-note')
+  const blLookdevChecksEl = pop.querySelector<HTMLElement>('#bl-lookdev-checks')
+  const blSetupMatsCb = pop.querySelector<HTMLInputElement>('#bl-setup-mats')
+  const blSetupLightCb = pop.querySelector<HTMLInputElement>('#bl-setup-light')
+  const blGrazingFadeCb = pop.querySelector<HTMLInputElement>('#bl-grazing-fade')
+  const blPathInput = pop.querySelector<HTMLInputElement>('#bl-path')
+  const blPickExeBtn = pop.querySelector<HTMLButtonElement>('#bl-pick-exe')
+  const blSaveCfgBtn = pop.querySelector<HTMLButtonElement>('#bl-save-cfg')
+  const blInstallAddonBtn = pop.querySelector<HTMLButtonElement>('#bl-install-addon')
+  const blFeedbackEl = pop.querySelector<HTMLElement>('#bl-feedback')
+
+  let blenderRenderMode: BlenderRenderMode = 'lookdev'
+
+  const blModeNotes: Record<BlenderRenderMode, string> = {
+    raw: '无添加导出：纯原生模型与贴图导入，不改动 Blender 现有材质节点、灯光与渲染设置',
+    lookdev: '还原渲染：自动修复双面叶卡背面变暗与纸片边，并匹配资产器风格化材质、灯光与渲染设置',
+  }
+
+  const syncBlenderModeUi = () => {
+    for (const btn of pop.querySelectorAll<HTMLButtonElement>('[data-bl-mode]')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.blMode === blenderRenderMode))
+    }
+    if (blModeNoteEl) blModeNoteEl.textContent = blModeNotes[blenderRenderMode]
+    if (blLookdevChecksEl?.classList && typeof blLookdevChecksEl.classList.toggle === 'function') {
+      blLookdevChecksEl.classList.toggle('is-muted', blenderRenderMode === 'raw')
+    }
+    if (blSetupMatsCb) blSetupMatsCb.disabled = blenderRenderMode === 'raw'
+    if (blSetupLightCb) blSetupLightCb.disabled = blenderRenderMode === 'raw'
+    if (blGrazingFadeCb) blGrazingFadeCb.disabled = blenderRenderMode === 'raw'
+  }
+  syncBlenderModeUi()
+
+  // Mount direct 1-click "发到 Blender" button right next to `#glb` across all studios
+  let blenderTopBtn: HTMLButtonElement | null = null
+  const triggerParent = (host.triggerButton as { parentElement?: Element | null }).parentElement
+  if (
+    triggerParent
+    && typeof host.triggerButton.insertAdjacentElement === 'function'
+    && typeof triggerParent.querySelector === 'function'
+    && !triggerParent.querySelector('#blender-send-btn')
+  ) {
+    blenderTopBtn = document.createElement('button')
+    blenderTopBtn.id = 'blender-send-btn'
+    blenderTopBtn.type = 'button'
+    blenderTopBtn.className = 'blender-top-btn'
+    blenderTopBtn.title = '一键导出当前 3D 模型并推送到 Blender 界面（已开插件实时热推送；未运行时自动启动 Blender；右键可打开桥接设置）'
+    blenderTopBtn.innerHTML = '<span class="bl-dot is-idle" aria-hidden="true"></span><span>发到 Blender</span>'
+    host.triggerButton.insertAdjacentElement('afterend', blenderTopBtn)
+  }
+
+  let latestBlenderStatus: BlenderBridgeStatus | null = null
+  let blenderSending = false
+
+  const setDotState = (mode: 'connected' | 'ready' | 'idle' | 'error') => {
+    const applyDot = (rootEl: Element | null | undefined) => {
+      if (!rootEl || typeof rootEl.querySelector !== 'function') return
+      const dot = rootEl.querySelector('.bl-dot')
+      if (!dot?.classList) return
+      dot.classList.remove('is-connected', 'is-ready', 'is-idle', 'is-error')
+      dot.classList.add(`is-${mode}`)
+    }
+    applyDot(blStatusPill)
+    applyDot(blenderPopBtn)
+    applyDot(blenderTopBtn)
+  }
+
+  const showBlenderFeedback = (text: string, isError = false) => {
+    if (!blFeedbackEl) return
+    blFeedbackEl.hidden = !text
+    blFeedbackEl.textContent = text
+    if (blFeedbackEl.classList && typeof blFeedbackEl.classList.toggle === 'function') {
+      blFeedbackEl.classList.toggle('is-error', isError)
+    }
+  }
+
+  const applyBlenderStatusUi = (st: BlenderBridgeStatus | null) => {
+    latestBlenderStatus = st
+    if (!st) {
+      setDotState('idle')
+      if (blStatusText) blStatusText.textContent = 'Blender 桥接：离线（仅支持本地开发/桌面版）'
+      if (blenderTopBtn) {
+        blenderTopBtn.title = '一键发送到 Blender（需在本地服务或桌面版下运行）'
+      }
+      return
+    }
+
+    if (blPortInput) blPortInput.value = String(st.config.port || st.port || 27895)
+    if (blCollectionInput) blCollectionInput.value = st.config.collection || 'VegetationStudio'
+    if (blReplaceCb) blReplaceCb.checked = st.config.replaceSameName !== false
+    if (blPreserveCb) blPreserveCb.checked = st.config.preserveTransform !== false
+    if (blFrameCb) blFrameCb.checked = st.config.frameViewport !== false
+    if (blAutoLaunchCb) blAutoLaunchCb.checked = st.config.autoLaunch !== false
+    if (st.config.renderMode === 'raw' || st.config.renderMode === 'lookdev') {
+      blenderRenderMode = st.config.renderMode
+    }
+    if (blSetupMatsCb) blSetupMatsCb.checked = st.config.setupMaterials !== false
+    if (blSetupLightCb) blSetupLightCb.checked = st.config.setupRenderAndLighting !== false
+    if (blGrazingFadeCb) blGrazingFadeCb.checked = st.config.grazingEdgeFade !== false
+    syncBlenderModeUi()
+    if (blPathInput) {
+      blPathInput.value = st.config.blenderPath || ''
+      blPathInput.placeholder = st.blenderBin
+        ? `已自动检测：${st.blenderBin}`
+        : 'Blender 路径（留空自动检测本机 blender.exe）'
+    }
+    if (blPickExeBtn) {
+      blPickExeBtn.hidden = !getDesktopApi()?.selectBlenderExecutable
+    }
+    if (blInstallAddonBtn) {
+      blInstallAddonBtn.textContent = st.addonInstalled ? '✓ 更新 Blender 插件' : '安装 Blender 插件'
+    }
+
+    const modeLabel = blenderRenderMode === 'lookdev' ? '还原渲染（材质+灯光）' : '无添加导出（原生材质）'
+    if (st.connected) {
+      setDotState('connected')
+      const ver = st.blenderVersion ? `Blender ${st.blenderVersion}` : 'Blender'
+      if (blStatusText) blStatusText.textContent = `已连接 ${ver} (:${st.port}) · 实时热推送`
+      if (blenderTopBtn) {
+        blenderTopBtn.title = `已实时连接 ${ver} (127.0.0.1:${st.port}) · 当前模式：${modeLabel} — 左键一键推送，右键打开设置`
+      }
+    } else if (st.blenderBinFound && st.config.autoLaunch) {
+      setDotState('ready')
+      if (blStatusText) blStatusText.textContent = `已就绪 · 点击自动启动 Blender 并载入`
+      if (blenderTopBtn) {
+        blenderTopBtn.title = `已检测到本机 Blender · 当前模式：${modeLabel} — 左键自动启动并载入，右键切换无添加/还原渲染设置`
+      }
+    } else {
+      setDotState('idle')
+      if (blStatusText) {
+        blStatusText.textContent = st.blenderBinFound
+          ? `未连接 (:${st.port}) · 请在 Blender 侧边栏开启桥接`
+          : '未检测到 Blender · 请点「⚙ 桥接设置」指定路径'
+      }
+    }
+  }
+
+  const refreshBlenderStatus = async (): Promise<BlenderBridgeStatus | null> => {
+    const st = await fetchBlenderBridgeStatus()
+    applyBlenderStatusUi(st)
+    return st
+  }
+
+  const readBlenderUiOptions = (): BlenderSendOptions => ({
+    port: blPortInput ? Number(blPortInput.value) || 27895 : undefined,
+    collection: blCollectionInput ? (blCollectionInput.value.trim() || 'VegetationStudio') : undefined,
+    replaceSameName: blReplaceCb ? blReplaceCb.checked : true,
+    preserveTransform: blPreserveCb ? blPreserveCb.checked : true,
+    frameViewport: blFrameCb ? blFrameCb.checked : true,
+    autoLaunch: blAutoLaunchCb ? blAutoLaunchCb.checked : true,
+    renderMode: blenderRenderMode,
+    setupMaterials: blSetupMatsCb ? blSetupMatsCb.checked : true,
+    setupRenderAndLighting: blSetupLightCb ? blSetupLightCb.checked : true,
+    grazingEdgeFade: blGrazingFadeCb ? blGrazingFadeCb.checked : true,
+  })
 
   const confirmLabelForFormat = () => {
     const isDesktop = Boolean(getDesktopApi()?.saveExportBundle)
@@ -180,6 +399,7 @@ export function bindGlbExportPopover(host: GlbExportHost) {
       bakeConvSel.disabled = true
       bakeDlBtn.disabled = true
       confirmBtn.disabled = true
+      if (blenderPopBtn) blenderPopBtn.disabled = true
       if (lodZipBtn) lodZipBtn.disabled = true
       return
     }
@@ -213,6 +433,7 @@ export function bindGlbExportPopover(host: GlbExportHost) {
     bakeConvSel.disabled = !canBakeBark
     bakeDlBtn.disabled = !canBakeBark
     confirmBtn.disabled = info.meshCount === 0
+    if (blenderPopBtn) blenderPopBtn.disabled = info.meshCount === 0
     if (lodZipBtn) lodZipBtn.disabled = info.meshCount === 0
     const modeLabel = opts.mode === 'merged' ? '1 个合并网格（多材质槽）' : `${info.meshCount} 个独立网格`
     const tags: string[] = []
@@ -346,10 +567,14 @@ export function bindGlbExportPopover(host: GlbExportHost) {
 
   const positionPopover = () => {
     const r = host.triggerButton.getBoundingClientRect()
-    const pw = 392
+    const pw = 404
     const left = Math.max(10, Math.min(window.innerWidth - pw - 10, r.right - pw))
-    pop.style.top = `${Math.round(r.bottom + 8)}px`
+    const top = Math.round(r.bottom + 8)
+    pop.style.top = `${top}px`
     pop.style.left = `${Math.round(left)}px`
+    if (typeof window.innerHeight === 'number' && window.innerHeight > 0) {
+      pop.style.maxHeight = `${Math.max(280, window.innerHeight - top - 12)}px`
+    }
   }
 
   const close = () => { pop.hidden = true }
@@ -362,6 +587,7 @@ export function bindGlbExportPopover(host: GlbExportHost) {
     refreshSummary()
     pop.hidden = false
     positionPopover()
+    void refreshBlenderStatus()
   }
 
   host.triggerButton.onclick = e => {
@@ -515,16 +741,282 @@ export function bindGlbExportPopover(host: GlbExportHost) {
     } finally {
       confirmBtn.textContent = confirmLabelForFormat()
       confirmBtn.disabled = false
+      if (blenderPopBtn) blenderPopBtn.disabled = false
       if (lodZipBtn) lodZipBtn.disabled = false
       host.triggerButton.disabled = false
       refreshSummary()
     }
   }
 
+  const runSendToBlender = async (override?: {
+    format?: ExportFileFormat
+    renderMode?: BlenderRenderMode
+    assetName?: string
+    collection?: string
+    replaceSameName?: boolean
+    preserveTransform?: boolean
+    frameViewport?: boolean
+    autoLaunch?: boolean
+  }): Promise<BlenderSendResult | undefined> => {
+    if (blenderSending) return undefined
+    host.onBeforeExport?.()
+    const root = host.getRoot()
+    if (!root) {
+      host.message(host.emptyMessage || '当前画布为空，请先生成或添加模型', true)
+      return undefined
+    }
+    refreshSummary()
+    const fmtChoice: ExportFileFormat = override?.format || exportFormat || 'glb'
+    // Blender always reads OpenGL (+Y) tangent-space normal maps
+    const opts: ExportGlbOptions = {
+      ...getOptions(),
+      exportFormat: fmtChoice,
+      bakeBarkNormalConvention: 'opengl',
+    }
+    const info = inspectGlbExport(root, opts)
+    if (info.meshCount === 0) {
+      host.message(host.emptyMessage || '当前模型不含可导出网格', true)
+      return undefined
+    }
+
+    blenderSending = true
+    const prevTopHtml = blenderTopBtn?.innerHTML || ''
+    const prevPopHtml = blenderPopBtn?.innerHTML || ''
+    if (blenderTopBtn) {
+      blenderTopBtn.disabled = true
+      blenderTopBtn.innerHTML = '<span class="bl-dot is-ready" aria-hidden="true"></span><span>推送中…</span>'
+    }
+    if (blenderPopBtn) {
+      blenderPopBtn.disabled = true
+      blenderPopBtn.textContent = '推送到 Blender…'
+    }
+    confirmBtn.disabled = true
+    if (lodZipBtn) lodZipBtn.disabled = true
+    host.triggerButton.disabled = true
+
+    try {
+      await nextFrame()
+      const rawFilename = host.getFilename(opts)
+      const baseSlug = rawFilename.replace(/\.(glb|gltf|fbx|zip)$/i, '')
+      const assetName = (override?.assetName || baseSlug || 'vegetation-asset').trim()
+      const uiOpts = readBlenderUiOptions()
+      const effRenderMode: BlenderRenderMode = override?.renderMode || uiOpts.renderMode || blenderRenderMode
+      const lookdevProfile = effRenderMode === 'lookdev'
+        ? extractBlenderLookdevProfile(root, host.getLightingPreset?.() ?? 'neutral', {
+            setupMaterials: uiOpts.setupMaterials !== false,
+            setupRenderAndLighting: uiOpts.setupRenderAndLighting !== false,
+            grazingEdgeFade: uiOpts.grazingEdgeFade !== false,
+          })
+        : undefined
+      const bridgeOpts: BlenderSendOptions = {
+        ...uiOpts,
+        renderMode: effRenderMode,
+        lookdev: lookdevProfile,
+        ...(override?.collection !== undefined ? { collection: override.collection } : {}),
+        ...(override?.replaceSameName !== undefined ? { replaceSameName: override.replaceSameName } : {}),
+        ...(override?.preserveTransform !== undefined ? { preserveTransform: override.preserveTransform } : {}),
+        ...(override?.frameViewport !== undefined ? { frameViewport: override.frameViewport } : {}),
+        ...(override?.autoLaunch !== undefined ? { autoLaunch: override.autoLaunch } : {}),
+      }
+
+      let result: BlenderSendResult
+      if (fmtChoice === 'fbx' || fmtChoice === 'gltf-split') {
+        const bundle = fmtChoice === 'fbx'
+          ? await exportFbxBundle(root, baseSlug, opts)
+          : await exportSplitGltfBundle(root, baseSlug, opts)
+        result = await sendBundleToBlender({
+          primaryFilename: bundle.primaryFilename,
+          files: bundle.files,
+          assetName,
+          options: bridgeOpts,
+        })
+      } else {
+        const blob = await host.exportBlob(opts)
+        const filename = rawFilename.endsWith('.glb') ? rawFilename : `${baseSlug}.glb`
+        result = await sendBlobToBlender({
+          blob,
+          filename,
+          assetName,
+          options: bridgeOpts,
+        })
+      }
+
+      const okMsg = formatBlenderSendSuccess(result)
+      activityLog.exportStep(`Blender 桥接推送成功：${okMsg}`, {
+        mode: result.mode,
+        assetName: result.assetName,
+        filePath: result.filePath,
+        bytes: result.bytes,
+        format: fmtChoice,
+        blender: result.blender,
+      })
+      host.message(okMsg)
+      showBlenderFeedback(okMsg, false)
+      if (!pop.hidden) close()
+      void refreshBlenderStatus()
+      if (result.mode === 'launched') {
+        // Re-probe after freshly launched Blender finishes starting its live listener
+        setTimeout(() => { void refreshBlenderStatus() }, 4500)
+      }
+      return result
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      activityLog.exportStep(`Blender 桥接推送失败：${msg}`, error, 'error')
+      host.message(msg, true)
+      showBlenderFeedback(msg, true)
+      setDotState('error')
+      // If user clicked topbar 1-click button and failed due to missing Blender path, open settings drawer cleanly
+      if (pop.hidden && /blender\.exe|插件|未检测到/i.test(msg)) {
+        open()
+        if (blSettingsEl) {
+          blSettingsEl.hidden = false
+          blToggleCfgBtn?.setAttribute('aria-expanded', 'true')
+        }
+      }
+      return undefined
+    } finally {
+      blenderSending = false
+      if (blenderTopBtn) {
+        blenderTopBtn.innerHTML = prevTopHtml
+        blenderTopBtn.disabled = false
+      }
+      if (blenderPopBtn) {
+        blenderPopBtn.innerHTML = prevPopHtml
+        blenderPopBtn.disabled = false
+      }
+      confirmBtn.disabled = false
+      if (lodZipBtn) lodZipBtn.disabled = false
+      host.triggerButton.disabled = false
+      if (latestBlenderStatus) applyBlenderStatusUi(latestBlenderStatus)
+      refreshSummary()
+    }
+  }
+
+  if (blenderPopBtn) {
+    blenderPopBtn.onclick = () => { void runSendToBlender() }
+  }
+  if (blenderTopBtn) {
+    blenderTopBtn.onclick = e => {
+      e.stopPropagation()
+      void runSendToBlender({ format: 'glb' })
+    }
+    blenderTopBtn.oncontextmenu = e => {
+      e.preventDefault()
+      e.stopPropagation()
+      open()
+      if (blSettingsEl) {
+        blSettingsEl.hidden = false
+        blToggleCfgBtn?.setAttribute('aria-expanded', 'true')
+      }
+    }
+  }
+  for (const btn of pop.querySelectorAll<HTMLButtonElement>('[data-bl-mode]')) {
+    btn.onclick = () => {
+      const nextMode: BlenderRenderMode = btn.dataset.blMode === 'raw' ? 'raw' : 'lookdev'
+      blenderRenderMode = nextMode
+      syncBlenderModeUi()
+      if (latestBlenderStatus) {
+        latestBlenderStatus = {
+          ...latestBlenderStatus,
+          config: { ...latestBlenderStatus.config, renderMode: nextMode },
+        }
+        applyBlenderStatusUi(latestBlenderStatus)
+      }
+      void updateBlenderBridgeConfig({ renderMode: nextMode }).catch(() => {})
+    }
+  }
+  if (blRefreshBtn) {
+    blRefreshBtn.onclick = () => {
+      showBlenderFeedback('')
+      void refreshBlenderStatus()
+    }
+  }
+  if (blToggleCfgBtn && blSettingsEl) {
+    blToggleCfgBtn.onclick = () => {
+      const nextOpen = blSettingsEl.hidden
+      blSettingsEl.hidden = !nextOpen
+      blToggleCfgBtn.setAttribute('aria-expanded', String(nextOpen))
+      if (nextOpen) void refreshBlenderStatus()
+    }
+  }
+  if (blPickExeBtn) {
+    blPickExeBtn.onclick = async () => {
+      const picker = getDesktopApi()?.selectBlenderExecutable
+      if (!picker) return
+      const res = await picker()
+      if (!res.canceled && res.filePath && blPathInput) {
+        blPathInput.value = res.filePath
+        showBlenderFeedback(`已选择：${res.filePath}（点击「保存」生效）`, false)
+      }
+    }
+  }
+  if (blSaveCfgBtn) {
+    blSaveCfgBtn.onclick = async () => {
+      blSaveCfgBtn.disabled = true
+      try {
+        const updated = await updateBlenderBridgeConfig({
+          port: blPortInput ? Number(blPortInput.value) || 27895 : 27895,
+          collection: blCollectionInput ? (blCollectionInput.value.trim() || 'VegetationStudio') : 'VegetationStudio',
+          blenderPath: blPathInput ? blPathInput.value.trim() : '',
+          replaceSameName: blReplaceCb ? blReplaceCb.checked : true,
+          preserveTransform: blPreserveCb ? blPreserveCb.checked : true,
+          frameViewport: blFrameCb ? blFrameCb.checked : true,
+          autoLaunch: blAutoLaunchCb ? blAutoLaunchCb.checked : true,
+          renderMode: blenderRenderMode,
+          setupMaterials: blSetupMatsCb ? blSetupMatsCb.checked : true,
+          setupRenderAndLighting: blSetupLightCb ? blSetupLightCb.checked : true,
+          grazingEdgeFade: blGrazingFadeCb ? blGrazingFadeCb.checked : true,
+        })
+        applyBlenderStatusUi(updated)
+        showBlenderFeedback('已保存 Blender 桥接配置', false)
+        host.message('已保存 Blender 桥接配置')
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        showBlenderFeedback(msg, true)
+        host.message(msg, true)
+      } finally {
+        blSaveCfgBtn.disabled = false
+      }
+    }
+  }
+  if (blInstallAddonBtn) {
+    blInstallAddonBtn.onclick = async () => {
+      blInstallAddonBtn.disabled = true
+      try {
+        const res = await installBlenderBridgeAddon()
+        const msg = res.message || '已安装 Blender 桥接插件'
+        showBlenderFeedback(msg, false)
+        host.message(msg)
+        void refreshBlenderStatus()
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        showBlenderFeedback(msg, true)
+        host.message(msg, true)
+      } finally {
+        blInstallAddonBtn.disabled = false
+      }
+    }
+  }
+
+  // Expose live hook for MCP `blender_send_asset` tool
+  if (typeof window !== 'undefined') {
+    ;(window as unknown as { __blenderBridgeSend?: typeof runSendToBlender }).__blenderBridgeSend = runSendToBlender
+  }
+
+  // Lazy non-blocking initial probe so topbar status dot reflects live Blender state
+  if (blenderTopBtn) {
+    setTimeout(() => { void refreshBlenderStatus() }, 300)
+  }
+
   const onDocClick = (e: MouseEvent) => {
     if (pop.hidden) return
     const t = e.target as Node
-    if (!pop.contains(t) && t !== host.triggerButton && !host.triggerButton.contains(t)) close()
+    if (
+      !pop.contains(t)
+      && t !== host.triggerButton
+      && !host.triggerButton.contains(t)
+      && (!blenderTopBtn || (t !== blenderTopBtn && !blenderTopBtn.contains(t)))
+    ) close()
   }
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key === 'Escape' && !pop.hidden) close()
@@ -533,5 +1025,5 @@ export function bindGlbExportPopover(host: GlbExportHost) {
   window.addEventListener('keydown', onKeyDown)
   window.addEventListener('resize', () => { if (!pop.hidden) positionPopover() })
 
-  return { open, close, getOptions, refreshSummary, exportLodZip: runExportLodZip }
+  return { open, close, getOptions, refreshSummary, exportLodZip: runExportLodZip, sendToBlender: runSendToBlender }
 }

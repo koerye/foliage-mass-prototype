@@ -2,6 +2,7 @@ node_modules/
 dist/
 release/
 .vegetation_studio_mcp.json
+blender-bridge.json
 mcp-screenshots/
 exports/
 .qa/

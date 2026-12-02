@@ -13,4 +13,5 @@ contextBridge.exposeInMainWorld('desktopApi', {
   openDataFolder: () => ipcRenderer.invoke('desktop:open-data-folder'),
   openPopoutWindow: route => ipcRenderer.invoke('desktop:open-popout', route),
   copyMcpConfig: () => ipcRenderer.invoke('desktop:copy-mcp-config'),
+  selectBlenderExecutable: () => ipcRenderer.invoke('desktop:pick-blender-exe'),
 })

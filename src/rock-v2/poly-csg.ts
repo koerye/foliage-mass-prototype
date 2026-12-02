@@ -48,7 +48,12 @@ export interface PolyCsgAudit {
   phases?: PolyCsgPhaseTimings
 }
 
-export type PolyCsgPresetId = 'sandstone-ledge-c2' | 'block-bluff-c2' | 'terraced-moss-bluff-c2'
+export type PolyCsgPresetId =
+  | 'sandstone-ledge-c2'
+  | 'block-bluff-c2'
+  | 'terraced-moss-bluff-c2'
+  | 'limestone-pebble-c2'
+  | 'terracotta-monolith-c2'
 
 export type PolyCsgVariantId =
   | 'sandstone-ledge-c1'
@@ -57,6 +62,10 @@ export type PolyCsgVariantId =
   | 'block-bluff-c2'
   | 'terraced-moss-bluff-c1'
   | 'terraced-moss-bluff-c2'
+  | 'limestone-pebble-c1'
+  | 'limestone-pebble-c2'
+  | 'terracotta-monolith-c1'
+  | 'terracotta-monolith-c2'
 
 export interface PolyCsgResult {
   id: PolyCsgVariantId
@@ -1975,6 +1984,669 @@ export async function buildTerracedMossBluffRouteC(
   )
 }
 
+// ---------------------------------------------------------------------------
+// Route C Archetype 4: Soft-Beveled Ivory Moss-Mottled Coastal Limestone
+//   (`limestone-pebble-c2` + single-stone builder `buildLimestoneSingleRouteC`)
+//   Plump, cleanly faceted convex limestone boulders with exact geometric
+//   auto-beveled pillowed ridges (no harsh jagged noise, no stacked box stairs).
+//   Default `limestone-pebble-c2` is a watertight Manifold-unioned 3-stone
+//   sculptural cluster (hero reclining boulder + upright leaning back boulder
+//   + smooth plump front cobble) matching the bare-stone 4-view turnaround.
+// ---------------------------------------------------------------------------
+interface LimestoneStoneConfig {
+  cx: number
+  cy: number
+  cz: number
+  rx: number
+  ry: number
+  rz: number
+  rotX?: number
+  rotY?: number
+  rotZ?: number
+  /** Controls rounding/pillowiness of auto-bevel cuts along ridges & corners (0.04..0.14). */
+  bevelDepth: number
+  bevelScale: number
+  /** Slight grounded bottom settle level (world Y). */
+  bottomY: number
+  seed: number
+  faceIdBase: number
+  bevelFaceIdBase: number
+  /** Optional facet richness: 'boulder' (14-16 broad faces) | 'cobble' (smoother rounded ovoid). */
+  profile?: 'boulder' | 'upright' | 'cobble'
+}
+
+function rotEulerVec3(v: Vec3, rx: number, ry: number, rz: number): Vec3 {
+  let { x, y, z } = v
+  if (rz) {
+    const c = Math.cos(rz), s = Math.sin(rz)
+    const nx = x * c - y * s, ny = x * s + y * c
+    x = nx; y = ny
+  }
+  if (rx) {
+    const c = Math.cos(rx), s = Math.sin(rx)
+    const ny = y * c - z * s, nz = y * s + z * c
+    y = ny; z = nz
+  }
+  if (ry) {
+    const c = Math.cos(ry), s = Math.sin(ry)
+    const nx = x * c + z * s, nz = -x * s + z * c
+    x = nx; z = nz
+  }
+  return { x, y, z }
+}
+
+function makeBeveledConvexLimestonePlanes(cfg: LimestoneStoneConfig): HalfSpacePlane[] {
+  const {
+    cx, cy, cz, rx, ry, rz,
+    rotX = 0, rotY = 0, rotZ = 0,
+    bevelDepth, bevelScale, bottomY, seed,
+    faceIdBase, bevelFaceIdBase, profile = 'boulder',
+  } = cfg
+  const jit = makeSeedJitter(seed, -1)
+
+  // Structured broad unit-sphere facet directions (clean large pentagon/hexagon planes like hand-sculpted low/mid-poly rocks!)
+  const unitDirs: { dir: Vec3; distMul: number }[] = []
+  const yaw0 = jit(1, Math.PI * 0.14)
+
+  // 1. Crown planes (2-3 broad sunlit top planes)
+  if (profile === 'cobble') {
+    unitDirs.push({ dir: vNorm({ x: 0.16 + jit(2, 0.08), y: 0.96, z: 0.14 + jit(3, 0.08) }), distMul: 0.97 })
+    unitDirs.push({ dir: vNorm({ x: -0.34 + jit(4, 0.08), y: 0.90, z: -0.22 + jit(5, 0.08) }), distMul: 0.99 })
+  } else if (profile === 'upright') {
+    unitDirs.push({ dir: vNorm({ x: 0.24 + jit(2, 0.08), y: 0.94, z: 0.18 + jit(3, 0.08) }), distMul: 0.96 })
+    unitDirs.push({ dir: vNorm({ x: -0.36 + jit(4, 0.08), y: 0.88, z: -0.18 + jit(5, 0.08) }), distMul: 0.97 })
+  } else {
+    // Hero elongated reclining boulder: 3 gently tilted crown facets forming a crisp sunlit top ridge
+    unitDirs.push({ dir: vNorm({ x: 0.18 + jit(2, 0.06), y: 0.95, z: 0.22 + jit(3, 0.06) }), distMul: 0.96 })
+    unitDirs.push({ dir: vNorm({ x: -0.36 + jit(4, 0.06), y: 0.89, z: 0.16 + jit(5, 0.06) }), distMul: 0.98 })
+    unitDirs.push({ dir: vNorm({ x: 0.10 + jit(6, 0.06), y: 0.90, z: -0.38 + jit(7, 0.06) }), distMul: 0.97 })
+  }
+
+  // 2. Upper-shoulder ring (4-5 facets sloping cleanly off the crown)
+  const shoulderN = profile === 'cobble' ? 5 : 4
+  for (let i = 0; i < shoulderN; i++) {
+    const a = yaw0 + (i + 0.35) * ((Math.PI * 2) / shoulderN) + jit(10 + i * 3, 0.18)
+    const ny = (profile === 'upright' ? 0.50 : 0.56) + jit(11 + i * 3, 0.08)
+    const rad = Math.sqrt(Math.max(0.08, 1 - ny * ny))
+    unitDirs.push({
+      dir: { x: Math.cos(a) * rad, y: ny, z: Math.sin(a) * rad },
+      distMul: 0.97 + jit(12 + i * 3, 0.045),
+    })
+  }
+
+  // 3. Broad mid-waist flank facets (5-6 clean planar walls giving the signature faceted silhouette!)
+  const waistN = profile === 'cobble' ? 6 : 6
+  for (let i = 0; i < waistN; i++) {
+    const a = yaw0 + i * ((Math.PI * 2) / waistN) + jit(30 + i * 3, 0.16)
+    const ny = (profile === 'upright' ? 0.06 : 0.10) + jit(31 + i * 3, 0.11)
+    const rad = Math.sqrt(Math.max(0.1, 1 - ny * ny))
+    // Gentle tapering on one end (asymmetric egg/bean profile like reference!)
+    const asym = Math.cos(a - 0.3) * (profile === 'cobble' ? 0.04 : 0.065)
+    unitDirs.push({
+      dir: { x: Math.cos(a) * rad, y: ny, z: Math.sin(a) * rad },
+      distMul: 0.98 + asym + jit(32 + i * 3, 0.04),
+    })
+  }
+
+  // 4. Lower tucked heel facets (4 facets curving softly inward toward grounded base)
+  const heelN = 4
+  for (let i = 0; i < heelN; i++) {
+    const a = yaw0 + (i + 0.5) * ((Math.PI * 2) / heelN) + jit(55 + i * 3, 0.18)
+    const ny = -0.56 + jit(56 + i * 3, 0.07)
+    const rad = Math.sqrt(Math.max(0.1, 1 - ny * ny))
+    unitDirs.push({
+      dir: { x: Math.cos(a) * rad, y: ny, z: Math.sin(a) * rad },
+      distMul: 0.94 + jit(57 + i * 3, 0.04),
+    })
+  }
+
+  // Convert ellipsoid tangent planes to world-space half-space planes
+  const primaryPlanes: HalfSpacePlane[] = []
+  let fid = faceIdBase
+  for (const item of unitDirs) {
+    const u = item.dir
+    // Exact ellipsoid tangent plane at p = (rx*u.x, ry*u.y, rz*u.z): normal proportional to (u.x/rx, u.y/ry, u.z/rz)
+    const nLocalRaw = { x: u.x / rx, y: u.y / ry, z: u.z / rz }
+    const nLen = Math.hypot(nLocalRaw.x, nLocalRaw.y, nLocalRaw.z) || 1
+    const nLocal = { x: nLocalRaw.x / nLen, y: nLocalRaw.y / nLen, z: nLocalRaw.z / nLen }
+    const hLocal = (1 / nLen) * item.distMul
+    const nWorld = vNorm(rotEulerVec3(nLocal, rotX, rotY, rotZ))
+    const hWorld = hLocal + (nWorld.x * cx + nWorld.y * cy + nWorld.z * cz)
+    primaryPlanes.push({ n: nWorld, h: hWorld, faceId: fid++ })
+  }
+  // Grounded bottom bearing plane slightly below bottomY (baseFlatTrim trims exact y=0)
+  primaryPlanes.push({ n: { x: 0, y: -1, z: 0 }, h: -bottomY, faceId: fid++ })
+
+  if (bevelScale <= 0.02 || bevelDepth <= 0.002) {
+    return primaryPlanes
+  }
+
+  // Exact convex hull pass -> discover sharp ridge edges & 3-way corners -> emit clean geometric bevel planes!
+  const hull = buildConvexPolyhedronMeshData(primaryPlanes, 4.0, faceIdBase)
+  const vp = hull.vertProperties
+  const tv = hull.triVerts
+  const fids = hull.faceID
+  const tCnt = tv.length / 3
+  const vCnt = vp.length / 3
+
+  // Map each primary faceID -> unit normal
+  const faceNormalMap = new Map<number, Vec3>()
+  for (const pl of primaryPlanes) {
+    if (pl.faceId !== undefined) faceNormalMap.set(pl.faceId, vNorm(pl.n))
+  }
+
+  const edgePairMap = new Map<string, { fA: number; fB: number; maxLen: number; mid: Vec3 }>()
+  const vertFaces: Set<number>[] = Array.from({ length: vCnt }, () => new Set<number>())
+
+  const edgeTris = new Map<string, { u: number; v: number; tris: number[] }>()
+  for (let t = 0; t < tCnt; t++) {
+    const a = tv[t * 3], b = tv[t * 3 + 1], c = tv[t * 3 + 2]
+    const f = fids[t]
+    vertFaces[a].add(f)
+    vertFaces[b].add(f)
+    vertFaces[c].add(f)
+    const pairs: [number, number][] = [[a, b], [b, c], [c, a]]
+    for (const [u, v] of pairs) {
+      const lo = u < v ? u : v
+      const hi = u < v ? v : u
+      const key = `${lo}:${hi}`
+      let rec = edgeTris.get(key)
+      if (!rec) { rec = { u: lo, v: hi, tris: [] }; edgeTris.set(key, rec) }
+      rec.tris.push(t)
+    }
+  }
+
+  for (const rec of edgeTris.values()) {
+    if (rec.tris.length !== 2) continue
+    const fA = fids[rec.tris[0]], fB = fids[rec.tris[1]]
+    if (fA === fB) continue
+    const loF = fA < fB ? fA : fB
+    const hiF = fA < fB ? fB : fA
+    const ax = vp[rec.u * 3], ay = vp[rec.u * 3 + 1], az = vp[rec.u * 3 + 2]
+    const bx = vp[rec.v * 3], by = vp[rec.v * 3 + 1], bz = vp[rec.v * 3 + 2]
+    const len = Math.hypot(bx - ax, by - ay, bz - az)
+    const mid = { x: 0.5 * (ax + bx), y: 0.5 * (ay + by), z: 0.5 * (az + bz) }
+    const pKey = `${loF}:${hiF}`
+    const prev = edgePairMap.get(pKey)
+    if (!prev || len > prev.maxLen) {
+      edgePairMap.set(pKey, { fA: loF, fB: hiF, maxLen: len, mid })
+    }
+  }
+
+  const bevelPlanes: HalfSpacePlane[] = []
+  const isNearDupNormal = (n: Vec3): boolean => {
+    for (const pl of primaryPlanes) {
+      if (vDot(pl.n, n) > 0.965) return true
+    }
+    for (const pl of bevelPlanes) {
+      if (vDot(pl.n, n) > 0.945) return true
+    }
+    return false
+  }
+  const supportOf = (n: Vec3): number => {
+    let maxD = -Infinity
+    for (let i = 0; i < vCnt; i++) {
+      const d = vp[i * 3] * n.x + vp[i * 3 + 1] * n.y + vp[i * 3 + 2] * n.z
+      if (d > maxD) maxD = d
+    }
+    return maxD
+  }
+
+  const minRadius = Math.min(rx, ry, rz)
+  const effBevel = bevelDepth * bevelScale
+  let bFid = bevelFaceIdBase
+
+  // Edge bevel planes along every significant dihedral ridge (creates velvety soft-rounded ridges
+  // and clean triangular 3-way corner transitions without triple-plane micro-sliver collisions!)
+  for (const e of edgePairMap.values()) {
+    if (e.maxLen < minRadius * 0.26) continue
+    const nA = faceNormalMap.get(e.fA)
+    const nB = faceNormalMap.get(e.fB)
+    if (!nA || !nB) continue
+    // Skip bottom bearing rim bevels (keep grounded flat bottom flush)
+    if (nA.y < -0.95 || nB.y < -0.95) continue
+    const dotN = clampRange(vDot(nA, nB), -1, 1)
+    const dihedralDeg = (Math.acos(dotN) * 180) / Math.PI
+    if (dihedralDeg < 32) continue
+    const nMid = vNorm({ x: nA.x + nB.x, y: nA.y + nB.y, z: nA.z + nB.z })
+    if (isNearDupNormal(nMid)) continue
+    const sup = supportOf(nMid)
+    const depth = clampRange(effBevel * (0.72 + (dihedralDeg / 90) * 0.42), 0.015 * minRadius, 0.13 * minRadius)
+    bevelPlanes.push({ n: nMid, h: sup - depth, faceId: bFid++ })
+  }
+
+  return [...primaryPlanes, ...bevelPlanes]
+}
+
+export async function buildLimestonePebbleRouteC(
+  variant: 'c1' | 'c2',
+  params?: RouteCSculptParams,
+  options?: BuildRouteCOptions,
+): Promise<PolyCsgResult> {
+  const seed = Math.round(params?.seed ?? 6204)
+  const jit = makeSeedJitter(seed, 6204)
+  const shoulderDepth = clampRange(params?.shoulderDepth ?? 1.0, 0.65, 1.35)
+  const bevelScale = variant === 'c1' ? 0 : clampRange(params?.bevelScale ?? 1.0, 0.0, 1.4)
+  const notchDepth = clampRange(params?.notchDepth ?? 1.0, 0.5, 1.4)
+  const subScale = 0.85 + shoulderDepth * 0.15
+  const bevMul = 0.85 + (1.4 - notchDepth) * 0.25
+
+  // 1. Hero reclining elongated ivory limestone boulder (right side of reference cluster)
+  const parentPlanes = makeBeveledConvexLimestonePlanes({
+    cx: 0.34 + jit(1, 0.025),
+    cy: 0.41 + jit(2, 0.015),
+    cz: 0.03 + jit(3, 0.02),
+    rx: 0.83,
+    ry: 0.44,
+    rz: 0.55,
+    rotX: 0.04 + jit(4, 0.03),
+    rotY: -0.14 + jit(5, 0.05),
+    rotZ: 0.09 + jit(6, 0.03),
+    bevelDepth: 0.034 * bevMul,
+    bevelScale,
+    bottomY: -0.02,
+    seed: seed + 11,
+    faceIdBase: 10,
+    bevelFaceIdBase: 110,
+    profile: 'boulder',
+  })
+
+  // 2. Two nestled companion stones fused cleanly via Manifold union (back-left upright + front-left smooth cobble)
+  const unionBlocks: { name: string; planes: HalfSpacePlane[]; faceIdBase: number }[] = [
+    {
+      name: 'rearLeftUprightStone',
+      faceIdBase: 35,
+      planes: makeBeveledConvexLimestonePlanes({
+        cx: -0.46 + jit(7, 0.025),
+        cy: 0.49 * subScale,
+        cz: -0.24 + jit(8, 0.025),
+        rx: 0.38 * subScale,
+        ry: 0.56 * subScale,
+        rz: 0.39 * subScale,
+        rotX: 0.12 + jit(9, 0.03),
+        rotY: 0.32 + jit(10, 0.06),
+        rotZ: -0.29 + jit(11, 0.03),
+        bevelDepth: 0.031 * bevMul,
+        bevelScale,
+        bottomY: -0.02,
+        seed: seed + 137,
+        faceIdBase: 35,
+        bevelFaceIdBase: 160,
+        profile: 'upright',
+      }),
+    },
+    {
+      name: 'frontLeftSmoothCobble',
+      faceIdBase: 70,
+      planes: makeBeveledConvexLimestonePlanes({
+        cx: -0.49 + jit(12, 0.025),
+        cy: 0.23 * subScale,
+        cz: 0.27 + jit(13, 0.025),
+        rx: 0.44 * subScale,
+        ry: 0.26 * subScale,
+        rz: 0.33 * subScale,
+        rotX: -0.04 + jit(14, 0.03),
+        rotY: 0.22 + jit(15, 0.06),
+        rotZ: 0.06 + jit(16, 0.03),
+        bevelDepth: 0.042 * bevMul,
+        bevelScale,
+        bottomY: -0.02,
+        seed: seed + 293,
+        faceIdBase: 70,
+        bevelFaceIdBase: 210,
+        profile: 'cobble',
+      }),
+    },
+  ]
+
+  // Exact flat grounded base slice at y = 0
+  const cutters: { name: string; planes: HalfSpacePlane[]; faceIdBase: number }[] = [
+    {
+      name: 'baseFlatTrim',
+      faceIdBase: 99,
+      planes: [{ n: { x: 0, y: 1, z: 0 }, h: 0.0, faceId: 99 }],
+    },
+  ]
+
+  return executePolyCsgRecipe(
+    {
+      id: variant === 'c1' ? 'limestone-pebble-c1' : 'limestone-pebble-c2',
+      name: variant === 'c1'
+        ? '乳白苔斑石灰岩 · 路线 C1 锐面基底 (Manifold)'
+        : '乳白苔斑石灰岩 · 路线 C2 柔倒角石灰岩簇 (Manifold)',
+      defaultCreaseDeg: variant === 'c1' ? 20 : 32,
+      parentPlanes,
+      unionBlocks,
+      cutters,
+    },
+    options,
+  )
+}
+
+/**
+ * Single-stone beveled limestone generator sharing the exact same math as `limestone-pebble-c2`,
+ * used for batch-exporting individual coastal boulders & smooth pebbles at exact target dimensions.
+ */
+export async function buildLimestoneSingleRouteC(
+  cfg: {
+    rx: number
+    ry: number
+    rz: number
+    profile?: 'boulder' | 'upright' | 'cobble'
+    bevelDepth?: number
+    bevelScale?: number
+    rotX?: number
+    rotY?: number
+    rotZ?: number
+    seed?: number
+  },
+  options?: BuildRouteCOptions,
+): Promise<PolyCsgResult> {
+  const seed = Math.round(cfg.seed ?? 6211)
+  const parentPlanes = makeBeveledConvexLimestonePlanes({
+    cx: 0,
+    cy: cfg.ry * 0.90,
+    cz: 0,
+    rx: cfg.rx,
+    ry: cfg.ry,
+    rz: cfg.rz,
+    rotX: cfg.rotX ?? 0.03,
+    rotY: cfg.rotY ?? 0.0,
+    rotZ: cfg.rotZ ?? 0.05,
+    bevelDepth: cfg.bevelDepth ?? Math.min(cfg.rx, cfg.ry, cfg.rz) * 0.056,
+    bevelScale: cfg.bevelScale ?? 1.0,
+    bottomY: -0.02,
+    seed,
+    faceIdBase: 10,
+    bevelFaceIdBase: 110,
+    profile: cfg.profile ?? 'boulder',
+  })
+  return executePolyCsgRecipe(
+    {
+      id: 'limestone-pebble-c2',
+      name: '乳白苔斑石灰岩 · 单石 (Manifold)',
+      defaultCreaseDeg: 32,
+      parentPlanes,
+      cutters: [
+        {
+          name: 'baseFlatTrim',
+          faceIdBase: 99,
+          planes: [{ n: { x: 0, y: 1, z: 0 }, h: 0.0, faceId: 99 }],
+        },
+      ],
+    },
+    options,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Route C Archetype 5: Tall Cleaved Terracotta Cliff Monolith
+//   (`terracotta-monolith-c1` / `c2`, inspired by stylized canyon monoliths)
+//   Vertical interlocking tapered sandstone columns separated by crisp deep
+//   vertical & diagonal through-going cleavage seams + stepped lower plinths.
+// ---------------------------------------------------------------------------
+export async function buildTerracottaMonolithRouteC(
+  variant: 'c1' | 'c2',
+  params?: RouteCSculptParams,
+  options?: BuildRouteCOptions,
+): Promise<PolyCsgResult> {
+  const seed = Math.round(params?.seed ?? 8420)
+  const jit = makeSeedJitter(seed, 8420)
+  const shoulderDepth = clampRange(params?.shoulderDepth ?? 1.0, 0.65, 1.35)
+  const bevelScale = variant === 'c1' ? 0 : clampRange(params?.bevelScale ?? 1.0, 0.0, 1.4)
+  const notchDepth = clampRange(params?.notchDepth ?? 1.0, 0.5, 1.4)
+  const dStep = (shoulderDepth - 1.0) * 0.16
+  const dNotch = notchDepth - 1.0
+
+  // 1. Tallest rear-left tapered crown spire (graceful narrow beveled summit, y ~ 1.98m)
+  const parentPlanes = makeTerraceBlockPlanes({
+    cx: -0.11 + jit(1, 0.02),
+    cz: -0.15 + jit(2, 0.02),
+    hx: 0.34,
+    hz: 0.32,
+    yTop: 1.98 + jit(3, 0.03),
+    yaw: 0.12 + jit(4, 0.04),
+    tiltX: -0.08,
+    tiltZ: 0.08,
+    batter: [0.13, 0.16, 0.13, 0.18],
+    wallSkew: [0.06, -0.09, 0.07, -0.08],
+    topBevel: [0.024, 0.026, 0.028, 0.022],
+    cornerBevel: [0.044, 0.040, 0.046, 0.038],
+    bevelScale,
+    faceIdBase: 10,
+    bevelFaceIdBase: 110,
+  })
+
+  // 2. Six interlocking vertical & stepped cliff columns fused cleanly via Manifold union
+  const unionBlocks: { name: string; planes: HalfSpacePlane[]; faceIdBase: number }[] = [
+    // Signature proud tall vertical front-right prism (intact flat beveled cap, graceful taper)
+    {
+      name: 'frontRightTallPillar',
+      faceIdBase: 20,
+      planes: makeTerraceBlockPlanes({
+        cx: 0.29 + jit(5, 0.015),
+        cz: 0.08 + jit(6, 0.015),
+        hx: 0.27,
+        hz: 0.30,
+        yTop: 1.80 - dStep * 0.25 + jit(7, 0.025),
+        yaw: -0.18 + jit(8, 0.03),
+        tiltX: 0.04,
+        tiltZ: 0.03,
+        batter: [0.12, 0.06, 0.10, 0.11],
+        wallSkew: [0.11, -0.05, 0.08, -0.06],
+        topBevel: [0.026, 0.020, 0.024, 0.020],
+        cornerBevel: [0.046, 0.034, 0.044, 0.036],
+        bevelScale,
+        faceIdBase: 20,
+        bevelFaceIdBase: 118,
+      }),
+    },
+    // Bold forward-bulging mid-left faceted shoulder buttress (steeply sloped angled crown plane!)
+    {
+      name: 'midFrontShoulderButtress',
+      faceIdBase: 30,
+      planes: makeTerraceBlockPlanes({
+        cx: -0.23 + jit(9, 0.02),
+        cz: 0.21 + jit(10, 0.02),
+        hx: 0.34,
+        hz: 0.31,
+        yTop: 1.34 - dStep * 0.55 + jit(11, 0.02),
+        yaw: 0.20 + jit(12, 0.04),
+        tiltX: -0.40,
+        tiltZ: 0.34,
+        batter: [0.06, 0.15, 0.15, 0.07],
+        wallSkew: [-0.08, 0.12, -0.10, 0.06],
+        topBevel: [0.024, 0.028, 0.032, 0.020],
+        cornerBevel: [0.044, 0.050, 0.054, 0.036],
+        bevelScale,
+        faceIdBase: 30,
+        bevelFaceIdBase: 126,
+      }),
+    },
+    // Chunky grounded lower-left stepped plinth base beneath mid shoulder
+    {
+      name: 'lowerLeftBasePlinth',
+      faceIdBase: 40,
+      planes: makeTerraceBlockPlanes({
+        cx: -0.34 + jit(13, 0.02),
+        cz: 0.36 + jit(14, 0.02),
+        hx: 0.35,
+        hz: 0.29,
+        yTop: 0.55 - dStep * 0.20 + jit(15, 0.015),
+        yaw: 0.26 + jit(16, 0.04),
+        tiltX: -0.10,
+        tiltZ: 0.15,
+        batter: [0.09, 0.16, 0.17, 0.08],
+        wallSkew: [0.09, -0.11, 0.12, -0.07],
+        topBevel: [0.024, 0.026, 0.028, 0.018],
+        cornerBevel: [0.044, 0.042, 0.048, 0.034],
+        bevelScale,
+        faceIdBase: 40,
+        bevelFaceIdBase: 134,
+      }),
+    },
+    // Lower-right offset foot plinth beneath the full through-going bedding seam of frontRightTallPillar
+    {
+      name: 'lowerRightFootPlinth',
+      faceIdBase: 46,
+      planes: makeTerraceBlockPlanes({
+        cx: 0.29 + jit(17, 0.015),
+        cz: 0.19 + jit(18, 0.015),
+        hx: 0.30,
+        hz: 0.29,
+        yTop: 0.57 + jit(19, 0.015),
+        yaw: -0.14 + jit(20, 0.03),
+        tiltX: 0.08,
+        tiltZ: 0.10,
+        batter: [0.11, 0.07, 0.12, 0.09],
+        topBevel: [0.022, 0.018, 0.024, 0.018],
+        cornerBevel: [0.040, 0.032, 0.042, 0.032],
+        bevelScale,
+        faceIdBase: 46,
+        bevelFaceIdBase: 138,
+      }),
+    },
+    // Rear-right tapered flank buttress (matches the rear 3/4 view in Luca Brighi's reference!)
+    {
+      name: 'rearRightFlankButtress',
+      faceIdBase: 50,
+      planes: makeTerraceBlockPlanes({
+        cx: 0.27 + jit(21, 0.02),
+        cz: -0.32 + jit(22, 0.02),
+        hx: 0.30,
+        hz: 0.26,
+        yTop: 1.22 - dStep * 0.35 + jit(23, 0.02),
+        yaw: -0.22 + jit(24, 0.04),
+        tiltX: 0.18,
+        tiltZ: -0.24,
+        batter: [0.14, 0.08, 0.08, 0.16],
+        wallSkew: [-0.08, 0.09, -0.07, 0.10],
+        topBevel: [0.024, 0.022, 0.022, 0.026],
+        cornerBevel: [0.042, 0.044, 0.036, 0.046],
+        bevelScale,
+        faceIdBase: 50,
+        bevelFaceIdBase: 142,
+      }),
+    },
+    // Rear-left stabilizing lower cheek buttress (clean 360-degree sculptural silhouette)
+    {
+      name: 'rearLeftHeelButtress',
+      faceIdBase: 56,
+      planes: makeTerraceBlockPlanes({
+        cx: -0.33 + jit(25, 0.02),
+        cz: -0.27 + jit(26, 0.02),
+        hx: 0.27,
+        hz: 0.26,
+        yTop: 0.96 - dStep * 0.25 + jit(27, 0.02),
+        yaw: 0.28 + jit(28, 0.04),
+        tiltX: -0.20,
+        tiltZ: -0.18,
+        batter: [0.08, 0.16, 0.09, 0.15],
+        topBevel: [0.020, 0.024, 0.020, 0.024],
+        cornerBevel: [0.036, 0.044, 0.036, 0.044],
+        bevelScale,
+        faceIdBase: 56,
+        bevelFaceIdBase: 146,
+      }),
+    },
+  ]
+
+  // 3. Crisp through-going geological cleavage seams (intact crowns, ZERO floating holes or mid-face gashes!)
+  const cutters: { name: string; planes: HalfSpacePlane[]; faceIdBase: number }[] = [
+    {
+      name: 'baseFlatTrim',
+      faceIdBase: 15,
+      planes: [{ n: { x: 0, y: 1, z: 0 }, h: 0.0, faceId: 15 }],
+    },
+    // Signature tight vertical cleavage seam cleanly separating frontRightTallPillar from midFrontShoulder & rearLeftSpire
+    {
+      name: 'primaryVerticalCleft',
+      faceIdBase: 60,
+      planes: buildFiniteVNotchPlanes({
+        origin: { x: 0.055 + jit(29, 0.010), y: 0.88, z: 0.39 - dNotch * 0.018 },
+        across: { x: 0.96, y: 0.09, z: -0.24 },
+        upOut: { x: 0.24, y: 0.02, z: 0.97 },
+        throatHalf: 0.015 * (1 + dNotch * 0.30),
+        angleLeftRad: 0.50,
+        angleRightRad: 0.42,
+        halfLenFront: 0.88,
+        halfLenBack: 0.88,
+        backFloorSlopeRad: 0.02,
+        frontFloorSlopeRad: 0.02,
+        faceIdBase: 60,
+      }),
+    },
+    // Full edge-to-edge through-going diagonal bedding seam wrapping cleanly across lower third of frontRightTallPillar
+    {
+      name: 'frontRightLowerBeddingSeam',
+      faceIdBase: 64,
+      planes: buildFiniteVNotchPlanes({
+        origin: { x: 0.24 + jit(30, 0.012), y: 0.59 + jit(31, 0.012), z: 0.33 - dNotch * 0.014 },
+        across: { x: 0.20, y: 0.98, z: 0.04 },
+        upOut: { x: 0.38, y: -0.09, z: 0.92 },
+        throatHalf: 0.013 * (1 + dNotch * 0.26),
+        angleLeftRad: 0.50,
+        angleRightRad: 0.44,
+        halfLenFront: 0.72,
+        halfLenBack: 0.72,
+        backFloorSlopeRad: 0.02,
+        frontFloorSlopeRad: 0.02,
+        faceIdBase: 64,
+      }),
+    },
+    // Rear vertical separation groove visible on back 3/4 view (keeps summit crown completely intact!)
+    {
+      name: 'rearVerticalSeam',
+      faceIdBase: 72,
+      planes: buildFiniteVNotchPlanes({
+        origin: { x: 0.06 + jit(32, 0.012), y: 0.72, z: -0.52 + dNotch * 0.016 },
+        across: { x: -0.94, y: 0.08, z: -0.32 },
+        upOut: { x: 0.32, y: 0.04, z: -0.95 },
+        throatHalf: 0.016 * (1 + dNotch * 0.28),
+        angleLeftRad: 0.50,
+        angleRightRad: 0.44,
+        halfLenFront: 0.68,
+        halfLenBack: 0.68,
+        backFloorSlopeRad: 0.02,
+        frontFloorSlopeRad: 0.02,
+        faceIdBase: 72,
+      }),
+    },
+    // Tight clean edge-straddling chisel facet on upper-left crest of rearLeftSpire
+    {
+      name: 'upperSpireChiselFlake',
+      faceIdBase: 82,
+      planes: buildFiniteVNotchPlanes({
+        origin: { x: -0.25 + jit(33, 0.012), y: 1.74, z: 0.08 },
+        across: { x: 0.70, y: 0.62, z: 0.35 },
+        upOut: { x: -0.64, y: 0.48, z: 0.60 },
+        throatHalf: 0.015,
+        angleLeftRad: 0.52,
+        angleRightRad: 0.36,
+        halfLenFront: 0.22,
+        halfLenBack: 0.22,
+        backFloorSlopeRad: 0.44,
+        frontFloorSlopeRad: 0.36,
+        faceIdBase: 82,
+      }),
+    },
+  ]
+
+  return executePolyCsgRecipe(
+    {
+      id: variant === 'c1' ? 'terracotta-monolith-c1' : 'terracotta-monolith-c2',
+      name: variant === 'c1'
+        ? '竖向裂隙红褐崖柱 · 路线 C1 锐面基底 (Manifold)'
+        : '竖向裂隙红褐崖柱 · 路线 C2 裂隙崖柱 (Manifold)',
+      defaultCreaseDeg: variant === 'c1' ? 18 : 26,
+      parentPlanes,
+      unionBlocks,
+      cutters,
+    },
+    options,
+  )
+}
+
 export async function buildRouteCRock(
   preset: PolyCsgPresetId,
   params?: RouteCSculptParams,
@@ -1982,6 +2654,12 @@ export async function buildRouteCRock(
 ): Promise<PolyCsgResult> {
   if (preset === 'terraced-moss-bluff-c2') {
     return buildTerracedMossBluffRouteC('c2', params, options)
+  }
+  if (preset === 'limestone-pebble-c2') {
+    return buildLimestonePebbleRouteC('c2', params, options)
+  }
+  if (preset === 'terracotta-monolith-c2') {
+    return buildTerracottaMonolithRouteC('c2', params, options)
   }
   if (preset === 'block-bluff-c2') {
     return buildBlockBluffRouteC('c2', params, options)

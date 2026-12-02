@@ -1,17 +1,21 @@
-// Unified user-saved preset store shared by Classic Studio (broadleaf.html) and AI Mode (ai.html).
+// Unified user-saved preset store shared by Classic Studio (broadleaf.html), AI Mode (ai.html),
+// Rock Studio (rock.html), and Clay Studio (clay.html).
 // Persists to local project file `user-presets/presets.json` via Vite middleware (`/api/presets`)
 // with automatic localStorage mirror & offline/static fallback.
 import type { Object3D } from 'three'
 import { parseAiScene, type AiSceneSpec } from '../ai/scene'
 import { parsePolyCRockSpec, polyCRockPresetIds, type PolyCRockSpec } from '../assembly/spec'
+import { getClayPreset, parseClaySpec, type ClayAssetSpec } from '../clay/spec'
+import { isValidEcoCategory, type EcologicalCategory } from '../ecology'
 import { parseRockSpec, type RockSpec } from '../rock/spec'
 import { parseTreeSpec, type TreeKind, type TreeSpec } from '../tree/spec'
 import { lightingPresets, type LightingPreset, type Viewer } from '../viewport'
 import { parseSavedTextureMap, type SavedTextureMap } from './texture-serialize'
 
-export type PresetScope = 'tree' | 'ai' | 'rock'
-export type SavedPresetKind = TreeKind | 'multi' | 'rock' | 'rock-c2'
-export type SavedPresetPayload = TreeSpec | AiSceneSpec | RockSpec | PolyCRockSpec
+export type PresetScope = 'tree' | 'ai' | 'rock' | 'clay'
+export type SavedPresetKind = TreeKind | 'multi' | 'rock' | 'rock-c2' | 'clay'
+export type ClayPresetPayload = ClayAssetSpec & { name?: string }
+export type SavedPresetPayload = TreeSpec | AiSceneSpec | RockSpec | PolyCRockSpec | ClayPresetPayload
 export type StorageMode = 'file' | 'local'
 
 export interface SavedPreset<T = SavedPresetPayload> {
@@ -28,6 +32,8 @@ export interface SavedPreset<T = SavedPresetPayload> {
   payload: T
   /** Optional serialized custom textures bound when saved from Tree Studio. */
   textures?: SavedTextureMap
+  /** Optional ecological category metadata; inferred automatically when omitted on legacy disk presets. */
+  ecoCategory?: EcologicalCategory | 'rock'
 }
 
 export interface PresetLibraryFile {
@@ -45,6 +51,7 @@ export interface SavePresetInput<T = SavedPresetPayload> {
   thumbnail: string
   payload: T
   textures?: SavedTextureMap
+  ecoCategory?: EcologicalCategory | 'rock'
 }
 
 const STORAGE_KEY = 'vegetation-studio:saved-presets:v1'
@@ -68,7 +75,10 @@ function isPolyCRockPayload(raw: unknown): boolean {
 export function parsePresetItem(raw: unknown): SavedPreset | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const o = raw as Record<string, unknown>
-  const scope: PresetScope | undefined = o.scope === 'tree' || o.scope === 'ai' || o.scope === 'rock' ? o.scope : undefined
+  const scope: PresetScope | undefined =
+    o.scope === 'tree' || o.scope === 'ai' || o.scope === 'rock' || o.scope === 'clay'
+      ? o.scope
+      : undefined
   if (!scope) return undefined
   try {
     let payload: SavedPresetPayload
@@ -84,6 +94,12 @@ export function parsePresetItem(raw: unknown): SavedPreset | undefined {
       payload = ai
       kind = ai.parts.length === 1 ? ai.parts[0].spec.kind : 'multi'
       defaultKindLabel = `${ai.parts.length} 部件场景`
+    } else if (scope === 'clay') {
+      if (!o.payload || typeof o.payload !== 'object' || Array.isArray(o.payload)) return undefined
+      const clay = parseClaySpec(o.payload)
+      payload = clay
+      kind = 'clay'
+      defaultKindLabel = getClayPreset(clay.archetype).name
     } else {
       if (o.kind === 'rock-c2' || isPolyCRockPayload(o.payload)) {
         const c2 = parsePolyCRockSpec(o.payload)
@@ -97,7 +113,10 @@ export function parsePresetItem(raw: unknown): SavedPreset | undefined {
         defaultKindLabel = rk.style === 'cel' ? '赛璐璐岩' : rk.style === 'handpainted' ? '手绘裂纹' : '厚涂切面'
       }
     }
-    const name = typeof o.name === 'string' && o.name.trim() ? o.name.trim().slice(0, 80) : payload.name || '未命名预设'
+    const payloadName = 'name' in payload && typeof payload.name === 'string' ? payload.name : ''
+    const name = typeof o.name === 'string' && o.name.trim()
+      ? o.name.trim().slice(0, 80)
+      : (payloadName || (scope === 'clay' ? defaultKindLabel : '未命名预设'))
     const lighting: LightingPreset = typeof o.lighting === 'string' && validLighting.has(o.lighting)
       ? o.lighting as LightingPreset
       : 'neutral'
@@ -112,6 +131,7 @@ export function parsePresetItem(raw: unknown): SavedPreset | undefined {
       ? Math.round(o.triangles)
       : 0
     const textures = scope === 'tree' ? parseSavedTextureMap(o.textures) : undefined
+    const ecoCategory = isValidEcoCategory(o.ecoCategory) ? o.ecoCategory : undefined
     return {
       id: typeof o.id === 'string' && o.id.trim() ? o.id.trim() : makeId(scope),
       scope,
@@ -125,6 +145,7 @@ export function parsePresetItem(raw: unknown): SavedPreset | undefined {
       updatedAt,
       payload,
       ...(textures ? { textures } : {}),
+      ...(ecoCategory ? { ecoCategory } : {}),
     }
   } catch {
     return undefined
@@ -159,7 +180,13 @@ export function mergePresetLists(a: SavedPreset[], b: SavedPreset[]): SavedPrese
     if (!prev || item.updatedAt > prev.updatedAt) {
       map.set(item.id, item)
     } else if (item.updatedAt === prev.updatedAt) {
-      map.set(item.id, { ...prev, ...item, thumbnail: item.thumbnail || prev.thumbnail })
+      const mergedTextures = item.textures ?? prev.textures
+      map.set(item.id, {
+        ...prev,
+        ...item,
+        thumbnail: item.thumbnail || prev.thumbnail,
+        ...(mergedTextures ? { textures: mergedTextures } : {}),
+      })
     }
   }
   return sortPresets([...map.values()])
@@ -191,6 +218,72 @@ export interface PresetStore {
   subscribe(listener: () => void): () => void
 }
 
+const PRESETS_IDB_NAME = 'vegetation-studio-presets-db'
+const PRESETS_IDB_STORE = 'presets'
+
+async function writePresetsIdb(key: string, data: SavedPreset[]): Promise<boolean> {
+  if (typeof indexedDB === 'undefined') return false
+  return new Promise<boolean>(resolve => {
+    try {
+      const req = indexedDB.open(PRESETS_IDB_NAME, 1)
+      req.onupgradeneeded = () => {
+        const db = req.result
+        if (!db.objectStoreNames.contains(PRESETS_IDB_STORE)) {
+          db.createObjectStore(PRESETS_IDB_STORE)
+        }
+      }
+      req.onsuccess = () => {
+        const db = req.result
+        try {
+          const tx = db.transaction(PRESETS_IDB_STORE, 'readwrite')
+          tx.objectStore(PRESETS_IDB_STORE).put(data, key)
+          tx.oncomplete = () => { db.close(); resolve(true) }
+          tx.onerror = () => { db.close(); resolve(false) }
+          tx.onabort = () => { db.close(); resolve(false) }
+        } catch {
+          db.close(); resolve(false)
+        }
+      }
+      req.onerror = () => resolve(false)
+    } catch {
+      resolve(false)
+    }
+  })
+}
+
+async function readPresetsIdb(key: string): Promise<SavedPreset[] | undefined> {
+  if (typeof indexedDB === 'undefined') return undefined
+  return new Promise(resolve => {
+    try {
+      const req = indexedDB.open(PRESETS_IDB_NAME, 1)
+      req.onupgradeneeded = () => {
+        const db = req.result
+        if (!db.objectStoreNames.contains(PRESETS_IDB_STORE)) {
+          db.createObjectStore(PRESETS_IDB_STORE)
+        }
+      }
+      req.onsuccess = () => {
+        const db = req.result
+        try {
+          const tx = db.transaction(PRESETS_IDB_STORE, 'readonly')
+          const getReq = tx.objectStore(PRESETS_IDB_STORE).get(key)
+          getReq.onsuccess = () => {
+            const res = Array.isArray(getReq.result) ? (getReq.result as SavedPreset[]) : undefined
+            db.close()
+            resolve(res)
+          }
+          getReq.onerror = () => { db.close(); resolve(undefined) }
+        } catch {
+          db.close(); resolve(undefined)
+        }
+      }
+      req.onerror = () => resolve(undefined)
+    } catch {
+      resolve(undefined)
+    }
+  })
+}
+
 export function createPresetStore(options: PresetStoreOptions = {}): PresetStore {
   const storage: StorageLike | null = options.storage !== undefined
     ? options.storage
@@ -214,16 +307,23 @@ export function createPresetStore(options: PresetStoreOptions = {}): PresetStore
     }
   }
 
-  const writeLocal = (list: SavedPreset[]) => {
-    if (!storage) return
+  const writeLocal = (list: SavedPreset[]): boolean => {
+    if (!storage) return false
     try {
       storage.setItem(STORAGE_KEY, JSON.stringify({ schemaVersion: 1, items: list }))
+      return true
     } catch {
-      // If localStorage quota is full (e.g. many thumbnails), retry storing without old thumbnails in local cache
+      // If localStorage quota is full, retry stripping thumbnails & heavy inline textures across ALL presets
       try {
-        const slim = list.map((p, i) => i < 24 ? p : { ...p, thumbnail: '' })
+        const slim = list.map(({ textures: _t, ...p }) => {
+          void _t
+          return { ...p, thumbnail: '' }
+        })
         storage.setItem(STORAGE_KEY, JSON.stringify({ schemaVersion: 1, items: slim }))
-      } catch { /* ignore quota error when file persistence is active */ }
+        return true
+      } catch {
+        return false
+      }
     }
   }
 
@@ -272,8 +372,12 @@ export function createPresetStore(options: PresetStoreOptions = {}): PresetStore
         }))
       } catch {}
     } else {
-      writeLocal(snapshot)
-      await writeRemote(snapshot)
+      const localOk = writeLocal(snapshot)
+      const idbOk = await writePresetsIdb(STORAGE_KEY, snapshot)
+      const remoteRes = await writeRemote(snapshot)
+      if (!localOk && !idbOk && !remoteRes.ok) {
+        throw new Error('本地存储空间已满，无法保存预设（请清理浏览器存储或连接本地文件服务）')
+      }
     }
     broadcastSync()
     notify()
@@ -299,6 +403,14 @@ export function createPresetStore(options: PresetStoreOptions = {}): PresetStore
   items = readLocal()
 
   const initPromise = (async () => {
+    const idbRaw = await readPresetsIdb(STORAGE_KEY)
+    if (idbRaw && idbRaw.length > 0) {
+      const idbItems = parsePresetLibrary(idbRaw)
+      if (idbItems.length > 0) {
+        items = items.length === 0 ? idbItems : mergePresetLists(items, idbItems)
+        notify()
+      }
+    }
     if (!apiUrl || !fetcher) return
     try {
       const resp = await fetcher(apiUrl, { cache: 'no-cache' })
@@ -339,7 +451,9 @@ export function createPresetStore(options: PresetStoreOptions = {}): PresetStore
   const reload = async (): Promise<SavedPreset[]> => {
     if (!apiUrl || !fetcher) {
       const local = readLocal()
-      items = local
+      const idbRaw = await readPresetsIdb(STORAGE_KEY)
+      const idbItems = idbRaw && idbRaw.length > 0 ? parsePresetLibrary(idbRaw) : []
+      items = idbItems.length > 0 ? mergePresetLists(local, idbItems) : local
       notify()
       return items
     }
@@ -379,10 +493,18 @@ export function createPresetStore(options: PresetStoreOptions = {}): PresetStore
       await initPromise
       return mutateWithRollback(() => {
         const now = new Date().toISOString()
-        const name = input.name.trim().slice(0, 80) || (input.scope === 'rock' ? '我的石头预设' : '我的植物预设')
+        const fallbackName = input.scope === 'rock'
+          ? '我的石头预设'
+          : input.scope === 'clay'
+            ? '我的粘土预设'
+            : '我的植物预设'
+        const name = input.name.trim().slice(0, 80) || fallbackName
         const payload = deepClone(input.payload)
-        payload.name = name
+        if (input.scope !== 'clay' && 'name' in payload) {
+          ;(payload as { name: string }).name = name
+        }
         const cleanTex = parseSavedTextureMap(input.textures)
+        const cleanEco = isValidEcoCategory(input.ecoCategory) ? input.ecoCategory : undefined
         const entry: SavedPreset<T> = {
           id: makeId(input.scope),
           scope: input.scope,
@@ -396,6 +518,7 @@ export function createPresetStore(options: PresetStoreOptions = {}): PresetStore
           updatedAt: now,
           payload,
           ...(cleanTex ? { textures: cleanTex } : {}),
+          ...(cleanEco ? { ecoCategory: cleanEco } : {}),
         }
         return { next: [entry, ...items], result: entry }
       })
@@ -408,9 +531,12 @@ export function createPresetStore(options: PresetStoreOptions = {}): PresetStore
         const prev = items[idx]
         const name = (input.name ?? prev.name).trim().slice(0, 80) || prev.name
         const payload = deepClone(input.payload)
-        payload.name = name
+        if (prev.scope !== 'clay' && 'name' in payload) {
+          ;(payload as { name: string }).name = name
+        }
         const cleanTex = input.textures !== undefined ? parseSavedTextureMap(input.textures) : prev.textures
-        const { textures: _oldTex, ...prevRest } = prev
+        const cleanEco = isValidEcoCategory(input.ecoCategory) ? input.ecoCategory : undefined
+        const { textures: _oldTex, ecoCategory: _oldEco, ...prevRest } = prev
         const updated: SavedPreset<T> = {
           ...prevRest,
           name,
@@ -422,6 +548,7 @@ export function createPresetStore(options: PresetStoreOptions = {}): PresetStore
           updatedAt: new Date().toISOString(),
           payload,
           ...(cleanTex ? { textures: cleanTex } : {}),
+          ...(cleanEco ? { ecoCategory: cleanEco } : {}),
         }
         return { next: items.map((x, i) => i === idx ? updated : x), result: updated }
       })
@@ -435,7 +562,9 @@ export function createPresetStore(options: PresetStoreOptions = {}): PresetStore
         if (!name) throw new Error('预设名称不能为空')
         const prev = items[idx]
         const payload = deepClone(prev.payload)
-        payload.name = name
+        if (prev.scope !== 'clay' && 'name' in payload) {
+          ;(payload as { name: string }).name = name
+        }
         const updated: SavedPreset = { ...prev, name, updatedAt: new Date().toISOString(), payload }
         return { next: items.map((x, i) => i === idx ? updated : x), result: updated }
       })

@@ -361,23 +361,52 @@ function paintDioramaTopCanvas(spec: AssemblyGroundSpec, sizePx = 768): HTMLCanv
 
   // Place families of marks in common patches. The same coverage field that paints
   // the soil trims each tuft, including islands and ragged grass along the verge.
+  // For warm/sandy palettes (e.g. underwater seabed), paint subtle sand/shell speckles instead of green grass flecks.
+  const isSandyGround = baseCol.r >= baseCol.g * 0.92
   const rand = rng(seed * 31 + 17)
-  for (let i = 0; i < 460; i++) {
-    const cx = rand() * sizePx, cy = rand() * sizePx
-    const spread = 3 + rand() * 16
-    const lean = (rand() - .5) * .8
-    const pale = rand() > .63
-    ctx.fillStyle = pale ? 'rgba(189,206,110,.46)' : 'rgba(26,86,55,.43)'
-    for (let j = 0; j < 14; j++) {
-      const x = Math.round(cx + (rand() + rand() - 1) * spread * 2)
-      const y = Math.round(cy + (rand() + rand() - 1) * spread)
-      if (x < 0 || y < 0 || x >= sizePx || y >= sizePx || grassCoverage[y * sizePx + x] < 180) continue
-      const h = 2 + rand() * 5
-      ctx.beginPath()
-      ctx.moveTo(x - h * .32, y)
-      ctx.lineTo(x + lean * h + h * .55, y - h)
-      ctx.lineTo(x + h * .48, y - .4)
-      ctx.fill()
+  if (isSandyGround) {
+    const shR = Math.round(clamp01(Math.pow(shCol.r, 1 / 2.2)) * 255)
+    const shG = Math.round(clamp01(Math.pow(shCol.g, 1 / 2.2)) * 255)
+    const shB = Math.round(clamp01(Math.pow(shCol.b, 1 / 2.2)) * 255)
+    const hiR = Math.round(clamp01(Math.pow(hiCol.r, 1 / 2.2)) * 255)
+    const hiG = Math.round(clamp01(Math.pow(hiCol.g, 1 / 2.2)) * 255)
+    const hiB = Math.round(clamp01(Math.pow(hiCol.b, 1 / 2.2)) * 255)
+    for (let i = 0; i < 420; i++) {
+      const cx = rand() * sizePx, cy = rand() * sizePx
+      const spread = 4 + rand() * 18
+      const light = rand() > 0.55
+      ctx.fillStyle = light
+        ? `rgba(${hiR},${hiG},${hiB},0.34)`
+        : `rgba(${shR},${shG},${shB},0.28)`
+      for (let j = 0; j < 10; j++) {
+        const x = Math.round(cx + (rand() + rand() - 1) * spread * 1.8)
+        const y = Math.round(cy + (rand() + rand() - 1) * spread)
+        if (x < 0 || y < 0 || x >= sizePx || y >= sizePx || grassCoverage[y * sizePx + x] < 180) continue
+        const rx = 1 + rand() * 2.4
+        const ry = 0.7 + rand() * 1.6
+        ctx.beginPath()
+        ctx.ellipse(x, y, rx, ry, rand() * Math.PI, 0, Math.PI * 2)
+        ctx.fill()
+      }
+    }
+  } else {
+    for (let i = 0; i < 460; i++) {
+      const cx = rand() * sizePx, cy = rand() * sizePx
+      const spread = 3 + rand() * 16
+      const lean = (rand() - .5) * .8
+      const pale = rand() > .63
+      ctx.fillStyle = pale ? 'rgba(189,206,110,.46)' : 'rgba(26,86,55,.43)'
+      for (let j = 0; j < 14; j++) {
+        const x = Math.round(cx + (rand() + rand() - 1) * spread * 2)
+        const y = Math.round(cy + (rand() + rand() - 1) * spread)
+        if (x < 0 || y < 0 || x >= sizePx || y >= sizePx || grassCoverage[y * sizePx + x] < 180) continue
+        const h = 2 + rand() * 5
+        ctx.beginPath()
+        ctx.moveTo(x - h * .32, y)
+        ctx.lineTo(x + lean * h + h * .55, y - h)
+        ctx.lineTo(x + h * .48, y - .4)
+        ctx.fill()
+      }
     }
   }
 

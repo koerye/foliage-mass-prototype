@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
+import { blenderBridgePlugin } from './scripts/blender-bridge-plugin.mjs'
 import { userPresetsPlugin } from './scripts/presets-plugin.mjs'
 import { userTexturesPlugin } from './scripts/textures-plugin.mjs'
 
@@ -26,7 +27,7 @@ function manifoldWasmBase64Plugin(): Plugin {
 
 export default defineConfig({
   base: './',
-  plugins: [userPresetsPlugin(), userTexturesPlugin(), manifoldWasmBase64Plugin()],
+  plugins: [userPresetsPlugin(), userTexturesPlugin(), blenderBridgePlugin(), manifoldWasmBase64Plugin()],
   worker: {
     plugins: () => [manifoldWasmBase64Plugin()],
   },
@@ -37,6 +38,17 @@ export default defineConfig({
   },
   build: {
     chunkSizeWarningLimit: 610,
-    rollupOptions: { input: { index: 'index.html', broadleaf: 'broadleaf.html', ai: 'ai.html', rock: 'rock.html', scene: 'scene.html', legacy: 'legacy.html' } },
+    rollupOptions: {
+      input: {
+        index: 'index.html',
+        broadleaf: 'broadleaf.html',
+        ai: 'ai.html',
+        rock: 'rock.html',
+        ...(fs.existsSync(path.resolve(process.cwd(), 'src/clay/main.ts')) ? { clay: 'clay.html' } : {}),
+        sketch: 'sketch.html',
+        scene: 'scene.html',
+        legacy: 'legacy.html',
+      },
+    },
   },
 })

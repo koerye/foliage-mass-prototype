@@ -18,7 +18,7 @@
 // Pointer events on gizmos/handles capture before OrbitControls so drags never rotate the camera,
 // while dragging elsewhere on the canvas still orbits freely.
 import {
-  BufferGeometry, DoubleSide, Float32BufferAttribute, Group, Line, LineBasicMaterial,
+  BufferGeometry, CatmullRomCurve3, DoubleSide, Float32BufferAttribute, Group, Line, LineBasicMaterial,
   LineSegments, Matrix4, Mesh, MeshBasicMaterial, Object3D, Plane, Raycaster, SphereGeometry,
   TubeGeometry, Vector2, Vector3,
 } from 'three'
@@ -34,11 +34,17 @@ import {
   type LeafNormalEditSpec, type LeafNormalMode, type NormalBrushKind, type NormalBrushStroke,
 } from '../tree/leaf-normals'
 import { buildSkeleton, hasGlobalBranchOffset, type Branch, type BranchRole, type Skeleton } from '../tree/skeleton'
-import type { BranchEdit, CrownHandle, TreeSpec, XYZ } from '../tree/spec'
+import type { BranchEdit, CrownHandle, TreeKind, TreeSpec, VinePathSpec, XYZ } from '../tree/spec'
+import type { HostMeshIndex } from '../tree/vine-host'
+import {
+  addVineStrand, cloneVinePaths, deleteVineControlPoint, insertVineControlPoint,
+  materializeVinePaths, removeVineStrand, updateVineControlPoint,
+} from '../tree/vine-path-edit'
 import { estimateBranchTriangles } from '../tree/wood'
 
 export type EditMode = 'select' | 'add-shape' | 'add-bare'
-export type EditSubMode = 'nodes' | 'crown' | 'leaves' | 'normals'
+export type EditSubMode = 'nodes' | 'crown' | 'leaves' | 'normals' | 'vine-path'
+export type VinePathTool = 'select' | 'add'
 export type LeafTool = 'clump' | LeafBrushKind | 'erase'
 export type NormalTool = 'center' | NormalBrushKind | 'erase'
 export type GizmoKind = 'length' | 'pitch' | 'yaw' | 'gravity' | 'radius'
@@ -76,6 +82,9 @@ export interface EditorHost {
   axis(): Vector3
   skeleton?(): Skeleton | undefined
   foliageObject?(): Object3D | undefined
+  vineHostObject?(): Object3D | undefined
+  vineHostIndex?(): HostMeshIndex | undefined
+  resolvedVinePaths?(): readonly VinePathSpec[] | undefined
   partId?(): string | undefined
   partLabel?(): string | undefined
   canHandleShortcuts?(): boolean
@@ -83,19 +92,26 @@ export interface EditorHost {
   setBranchEdits?(edits: BranchEdit[], final: boolean): void
   setLeafEdits?(next: LeafEditSpec | undefined, final: boolean): void
   setNormalEdit?(next: LeafNormalEditSpec, final: boolean): void
+  setVinePaths?(paths: VinePathSpec[], final: boolean): void
   selected(handle: CrownHandle | undefined): void
   selectedBranch?(info: SelectedBranchInfo | undefined): void
   onStateChange?(): void
   otherParts?(): PickablePart[]
   focusPart?(partId: string): void
+  nextHistorySeq?(): number
+  shouldHandleUndoShortcut?(): boolean
+  shouldHandleRedoShortcut?(): boolean
 }
 
 interface UndoEntry {
+  kind: TreeKind
   partId?: string
+  seq?: number
   branchEdits: BranchEdit[]
   handles: CrownHandle[]
   leafEdits?: LeafEditSpec
   normalEdit: LeafNormalEditSpec
+  vinePaths?: VinePathSpec[]
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
@@ -292,6 +308,31 @@ export class CrownEditor {
   private dragLeafClump?: { id: number; plane: Plane; grab: Vector3; snapshot: UndoEntry; moved: boolean }
   private dragLeafBrush?: { lastLocal: Vector3; snapshot: UndoEntry; changed: boolean }
 
+  // 3D Vine Path Editor visuals & interaction
+  vineTool: VinePathTool = 'select'
+  vineInsertMode: 'nearest' | 'append' = 'nearest'
+  selectedVineStrandId: number | undefined
+  selectedVinePointIdx: number | undefined
+  hoveredVinePoint: { strandId: number; pointIdx: number } | undefined
+  private readonly vineGroup = new Group()
+  private readonly vineSplinesGroup = new Group()
+  private readonly vineHandlesGroup = new Group()
+  private readonly matVineSplineActive = new LineBasicMaterial({ color: '#fde047', depthTest: false })
+  private readonly matVineSplineInactive = new LineBasicMaterial({ color: '#4ade80', transparent: true, opacity: 0.62, depthTest: false })
+  private readonly matVinePt = new MeshBasicMaterial({ color: '#34d399', depthTest: false })
+  private readonly matVinePtSelected = new MeshBasicMaterial({ color: '#fde047', depthTest: false })
+  private readonly matVinePtHover = new MeshBasicMaterial({ color: '#fff482', depthTest: false })
+  private readonly matVinePtInactive = new MeshBasicMaterial({ color: '#6ee7b7', transparent: true, opacity: 0.7, depthTest: false })
+  private dragVinePoint?: {
+    strandId: number
+    pointIdx: number
+    plane: Plane
+    grab: Vector3
+    startPaths: VinePathSpec[]
+    snapshot: UndoEntry
+    moved: boolean
+  }
+
   // SpeedTree Crisp Vector Gizmo Overlay (SVG + Tooltip locked to 3D branch pivot)
   private readonly overlay: HTMLDivElement
   private readonly svg: SVGSVGElement
@@ -347,10 +388,12 @@ export class CrownEditor {
   private rootScreen = { x: -100, y: -100 }
   private splineScreens: { x: number; y: number }[] = []
   private readonly undoStack: UndoEntry[] = []
+  private readonly redoStack: UndoEntry[] = []
   private readonly removeRenderListener: () => void
 
   constructor(private readonly viewer: Viewer, private readonly host: EditorHost) {
     this.group.name = 'crown-editor'
+    this.group.userData.exportIgnore = true
     this.wire.renderOrder = 998
     this.crownGroup.add(this.shell, this.wire, this.handleMeshes)
     this.guideLines.renderOrder = 994
@@ -374,7 +417,13 @@ export class CrownEditor {
     this.leafCursorMesh.visible = false
     this.leafGroup.add(this.leafClumpMeshes, this.leafBrushZones, this.leafCursorMesh)
     this.leafGroup.visible = false
-    this.group.add(this.crownGroup, this.nodeGroup, this.leafGroup, this.normalGroup)
+    this.vineGroup.name = 'VinePathEditor'
+    this.vineGroup.userData.exportIgnore = true
+    this.vineSplinesGroup.userData.exportIgnore = true
+    this.vineHandlesGroup.userData.exportIgnore = true
+    this.vineGroup.add(this.vineSplinesGroup, this.vineHandlesGroup)
+    this.vineGroup.visible = false
+    this.group.add(this.crownGroup, this.nodeGroup, this.leafGroup, this.normalGroup, this.vineGroup)
     this.group.visible = false
     viewer.scene.add(this.group)
 
@@ -488,7 +537,7 @@ export class CrownEditor {
     const hadDrag = Boolean(
       this.dragCrown || this.dragGizmo || this.dragSpline || this.dragRoot
       || this.dragNormalCenter || this.dragNormalBrush
-      || this.dragLeafClump || this.dragLeafBrush || this.clickCandidate,
+      || this.dragLeafClump || this.dragLeafBrush || this.dragVinePoint || this.clickCandidate,
     )
     this.dragCrown = undefined
     this.dragHandles = undefined
@@ -499,6 +548,7 @@ export class CrownEditor {
     this.dragNormalBrush = undefined
     this.dragLeafClump = undefined
     this.dragLeafBrush = undefined
+    this.dragVinePoint = undefined
     this.clickCandidate = undefined
     if (hadDrag) {
       this.viewer.controls.enabled = true
@@ -513,7 +563,7 @@ export class CrownEditor {
 
   private get isGroundKind() {
     const k = this.host.spec().kind
-    return k === 'grass' || k === 'fern' || k === 'flowerbed' || k === 'bamboo' || k === 'lotus'
+    return k === 'grass' || k === 'fern' || k === 'flowerbed' || k === 'bamboo' || k === 'lotus' || k === 'botanical' || k === 'underwater' || k === 'vine'
   }
 
   private currentSkeleton(): Skeleton {
@@ -526,80 +576,174 @@ export class CrownEditor {
   private snapshot(): UndoEntry {
     const s = this.host.spec()
     return {
+      kind: s.kind,
       partId: this.host.partId?.(),
+      seq: this.host.nextHistorySeq?.(),
       branchEdits: cloneEdits(s.branchEdits),
       handles: cloneHandles(s.handles),
       leafEdits: hasLeafEdits(s.leafEdits) ? cloneLeafEditSpec(s.leafEdits) : undefined,
       normalEdit: cloneLeafNormalEdit(s.normalEdit),
+      ...(s.kind === 'vine' ? { vinePaths: cloneVinePaths(s.vine?.paths) } : {}),
     }
   }
 
   private pushUndo(entry: UndoEntry) {
     this.undoStack.push(entry)
     if (this.undoStack.length > 30) this.undoStack.shift()
+    this.redoStack.length = 0
     this.host.onStateChange?.()
   }
 
   canUndo() { return this.undoStack.length > 0 }
+  canRedo() { return this.redoStack.length > 0 }
+  get topUndoSeq(): number { return this.undoStack[this.undoStack.length - 1]?.seq ?? -1 }
+  get topRedoSeq(): number { return this.redoStack[this.redoStack.length - 1]?.seq ?? -1 }
 
   clearUndo() {
-    if (this.undoStack.length === 0) return
+    if (this.undoStack.length === 0 && this.redoStack.length === 0) return
     this.undoStack.length = 0
+    this.redoStack.length = 0
     this.host.onStateChange?.()
   }
 
-  undo(): boolean {
-    const prev = this.undoStack.pop()
-    if (!prev) return false
-    if (prev.partId && this.host.partId && this.host.partId() !== prev.partId) {
-      if (this.host.focusPart) this.host.focusPart(prev.partId)
-      else return false
-    }
-    if (this.host.setBranchEdits) this.host.setBranchEdits(prev.branchEdits, true)
-    if (this.host.setLeafEdits) this.host.setLeafEdits(prev.leafEdits, true)
-    if (this.host.setNormalEdit) this.host.setNormalEdit(prev.normalEdit, true)
-    this.host.setHandles(prev.handles, true)
+  removePartUndo(partId: string) {
+    const keepUndo = this.undoStack.filter(entry => entry.partId !== partId)
+    const keepRedo = this.redoStack.filter(entry => entry.partId !== partId)
+    if (keepUndo.length === this.undoStack.length && keepRedo.length === this.redoStack.length) return
+    this.undoStack.length = 0
+    this.undoStack.push(...keepUndo)
+    this.redoStack.length = 0
+    this.redoStack.push(...keepRedo)
     this.host.onStateChange?.()
-    this.refresh()
-    return true
+  }
+
+  private applyUndoEntry(entry: UndoEntry) {
+    if (this.host.setBranchEdits) this.host.setBranchEdits(entry.branchEdits, true)
+    if (this.host.setLeafEdits) this.host.setLeafEdits(entry.leafEdits, true)
+    if (this.host.setNormalEdit) this.host.setNormalEdit(entry.normalEdit, true)
+    if (entry.vinePaths !== undefined && this.host.spec().kind === 'vine' && this.host.setVinePaths) {
+      this.host.setVinePaths(entry.vinePaths, true)
+    }
+    this.host.setHandles(entry.handles, true)
+  }
+
+  undo(): boolean {
+    let discarded = false
+    while (this.undoStack.length > 0) {
+      const prev = this.undoStack.pop()!
+      if (prev.partId && this.host.partId && this.host.partId() !== prev.partId) {
+        if (this.host.focusPart) {
+          this.host.focusPart(prev.partId)
+          if (this.host.partId() !== prev.partId) {
+            discarded = true
+            continue
+          }
+        } else {
+          this.undoStack.push(prev)
+          if (discarded) this.host.onStateChange?.()
+          return false
+        }
+      }
+      if (prev.kind !== this.host.spec().kind) {
+        this.undoStack.length = 0
+        this.redoStack.length = 0
+        this.host.onStateChange?.()
+        return false
+      }
+      const redoSnap = this.snapshot()
+      redoSnap.seq = prev.seq
+      this.redoStack.push(redoSnap)
+      if (this.redoStack.length > 30) this.redoStack.shift()
+      this.applyUndoEntry(prev)
+      this.host.onStateChange?.()
+      this.refresh()
+      return true
+    }
+    if (discarded) this.host.onStateChange?.()
+    return false
+  }
+
+  redo(): boolean {
+    let discarded = false
+    while (this.redoStack.length > 0) {
+      const next = this.redoStack.pop()!
+      if (next.partId && this.host.partId && this.host.partId() !== next.partId) {
+        if (this.host.focusPart) {
+          this.host.focusPart(next.partId)
+          if (this.host.partId() !== next.partId) {
+            discarded = true
+            continue
+          }
+        } else {
+          this.redoStack.push(next)
+          if (discarded) this.host.onStateChange?.()
+          return false
+        }
+      }
+      if (next.kind !== this.host.spec().kind) {
+        this.redoStack.length = 0
+        this.host.onStateChange?.()
+        return false
+      }
+      const undoSnap = this.snapshot()
+      undoSnap.seq = next.seq
+      this.undoStack.push(undoSnap)
+      if (this.undoStack.length > 30) this.undoStack.shift()
+      this.applyUndoEntry(next)
+      this.host.onStateChange?.()
+      this.refresh()
+      return true
+    }
+    if (discarded) this.host.onStateChange?.()
+    return false
   }
 
   setEnabled(on: boolean) {
     this.cancelActiveDrag()
     this.enabled = on
     this.group.visible = on
-    this.overlay.hidden = !on || (this.subMode !== 'nodes' && this.subMode !== 'crown')
-    this.svg.style.display = this.subMode === 'nodes' ? '' : 'none'
-    if (!on) {
-      this.setMode('select')
-      this.hoveredBranchId = undefined
-      this.hoveredHandleId = undefined
-      this.lastHandleCycle = undefined
-      this.hoverBadge.hidden = true
-      this.tooltip.hidden = true
-      this.normalCursorMesh.visible = false
-      this.leafCursorMesh.visible = false
-      foliageNormalView.uNormalDebug.value = 0
-    } else {
-      // Auto-select crown sculpt on ground plants when in nodes mode; keep 'leaves' & 'normals' allowed for ALL plant kinds!
-      if (this.isGroundKind && this.subMode === 'nodes') {
+    const kind = this.host.spec().kind
+    if (on) {
+      if (kind === 'vine' && (this.subMode === 'nodes' || this.subMode === 'crown')) {
+        this.subMode = 'vine-path'
+      } else if (kind !== 'vine' && this.subMode === 'vine-path') {
+        this.subMode = this.isGroundKind ? 'crown' : 'nodes'
+      } else if (this.isGroundKind && this.subMode === 'nodes') {
         this.subMode = 'crown'
       } else if (this.subMode === 'nodes' && this.selectedBranchId === undefined) {
         const sk = this.currentSkeleton()
         if (sk.branches.length > 0) this.selectedBranchId = sk.branches[0].id
       }
       foliageNormalView.uNormalDebug.value = this.subMode === 'normals' && this.normalDebugColor ? 1 : 0
+    } else {
+      this.setMode('select')
+      this.hoveredBranchId = undefined
+      this.hoveredHandleId = undefined
+      this.hoveredVinePoint = undefined
+      this.lastHandleCycle = undefined
+      this.hoverBadge.hidden = true
+      this.tooltip.hidden = true
+      this.normalCursorMesh.visible = false
+      this.leafCursorMesh.visible = false
+      foliageNormalView.uNormalDebug.value = 0
     }
+    this.overlay.hidden = !on || (this.subMode !== 'nodes' && this.subMode !== 'crown')
+    this.svg.style.display = this.subMode === 'nodes' ? '' : 'none'
+    this.viewer.renderer.domElement.style.cursor = on && ((this.subMode === 'normals' && this.normalTool !== 'center') || this.subMode === 'leaves' || (this.subMode === 'vine-path' && this.vineTool === 'add')) ? 'crosshair' : ''
     this.refresh()
     this.host.onStateChange?.()
   }
 
   setSubMode(sub: EditSubMode) {
     this.cancelActiveDrag()
-    if (sub === 'nodes' && this.isGroundKind) sub = 'crown'
+    const kind = this.host.spec().kind
+    if (kind === 'vine' && (sub === 'nodes' || sub === 'crown')) sub = 'vine-path'
+    else if (kind !== 'vine' && sub === 'vine-path') sub = this.isGroundKind ? 'crown' : 'nodes'
+    else if (sub === 'nodes' && this.isGroundKind) sub = 'crown'
     this.subMode = sub
     this.setMode('select')
     this.hoveredHandleId = undefined
+    this.hoveredVinePoint = undefined
     this.lastHandleCycle = undefined
     this.hoverBadge.hidden = true
     this.tooltip.hidden = true
@@ -612,7 +756,10 @@ export class CrownEditor {
       const sk = this.currentSkeleton()
       if (sk.branches.length > 0) this.selectedBranchId = sk.branches[0].id
     }
-    this.viewer.renderer.domElement.style.cursor = (sub === 'normals' && this.normalTool !== 'center') || sub === 'leaves' ? 'crosshair' : ''
+    this.viewer.renderer.domElement.style.cursor =
+      (sub === 'normals' && this.normalTool !== 'center') || sub === 'leaves' || (sub === 'vine-path' && this.vineTool === 'add')
+        ? 'crosshair'
+        : ''
     this.refresh()
     this.host.onStateChange?.()
   }
@@ -861,13 +1008,168 @@ export class CrownEditor {
     this.host.setBranchEdits([], true)
   }
 
+  getActiveVinePaths(): VinePathSpec[] {
+    const spec = this.host.spec()
+    if (spec.kind !== 'vine') return []
+    const explicit = spec.vine?.paths
+    if (explicit && explicit.length > 0) return explicit
+    return [...(this.host.resolvedVinePaths?.() ?? [])]
+  }
+
+  private ensureSelectedVineSelection(paths: readonly VinePathSpec[]) {
+    if (!paths.length) {
+      this.selectedVineStrandId = undefined
+      this.selectedVinePointIdx = undefined
+      return
+    }
+    let strand = paths.find(p => p.id === this.selectedVineStrandId)
+    if (!strand) {
+      strand = paths[0]
+      this.selectedVineStrandId = strand.id
+      this.selectedVinePointIdx = 0
+    }
+    if (this.selectedVinePointIdx === undefined || this.selectedVinePointIdx < 0) {
+      this.selectedVinePointIdx = 0
+    } else if (this.selectedVinePointIdx >= strand.controlPoints.length) {
+      this.selectedVinePointIdx = Math.max(0, strand.controlPoints.length - 1)
+    }
+  }
+
+  getSelectedVineInfo(): {
+    strandCount: number
+    strandId: number
+    strandIndex: number
+    pointCount: number
+    pointIdx: number
+    point?: XYZ
+    hasExplicitPaths: boolean
+  } | undefined {
+    const spec = this.host.spec()
+    if (spec.kind !== 'vine') return undefined
+    const paths = this.getActiveVinePaths()
+    this.ensureSelectedVineSelection(paths)
+    const sIdx = paths.findIndex(p => p.id === this.selectedVineStrandId)
+    const strand = sIdx >= 0 ? paths[sIdx] : undefined
+    if (!strand) return undefined
+    const pIdx = this.selectedVinePointIdx ?? 0
+    return {
+      strandCount: paths.length,
+      strandId: strand.id,
+      strandIndex: sIdx,
+      pointCount: strand.controlPoints.length,
+      pointIdx: pIdx,
+      point: strand.controlPoints[pIdx],
+      hasExplicitPaths: Boolean(spec.vine?.paths && spec.vine.paths.length > 0),
+    }
+  }
+
+  setVineTool(tool: VinePathTool) {
+    this.vineTool = tool
+    this.viewer.renderer.domElement.style.cursor =
+      this.enabled && this.subMode === 'vine-path' && tool === 'add' ? 'crosshair' : ''
+    this.host.onStateChange?.()
+  }
+
+  setVineInsertMode(mode: 'nearest' | 'append') {
+    this.vineInsertMode = mode
+    this.host.onStateChange?.()
+  }
+
+  cycleVineStrand(step: 1 | -1) {
+    const paths = this.getActiveVinePaths()
+    if (!paths.length) return
+    this.ensureSelectedVineSelection(paths)
+    const idx = paths.findIndex(p => p.id === this.selectedVineStrandId)
+    const nextIdx = idx < 0 ? 0 : (idx + step + paths.length) % paths.length
+    this.selectedVineStrandId = paths[nextIdx].id
+    this.selectedVinePointIdx = Math.min(this.selectedVinePointIdx ?? 0, Math.max(0, paths[nextIdx].controlPoints.length - 1))
+    this.refresh()
+    this.host.onStateChange?.()
+  }
+
+  addNewVineStrand() {
+    if (!this.host.setVinePaths) return
+    const spec = this.host.spec()
+    if (spec.kind !== 'vine') return
+    this.pushUndo(this.snapshot())
+    const base = materializeVinePaths(spec, this.host.resolvedVinePaths?.())
+    const res = addVineStrand(base, this.host.vineHostIndex?.(), (spec.seed ?? 1) + base.length * 97)
+    this.selectedVineStrandId = res.newStrandId
+    this.selectedVinePointIdx = 0
+    this.host.setVinePaths(res.paths, true)
+    this.refresh()
+    this.host.onStateChange?.()
+  }
+
+  removeSelectedVineStrand(): { deleted: boolean; reason?: string } {
+    if (!this.host.setVinePaths) return { deleted: false }
+    const spec = this.host.spec()
+    if (spec.kind !== 'vine') return { deleted: false }
+    const base = materializeVinePaths(spec, this.host.resolvedVinePaths?.())
+    this.ensureSelectedVineSelection(base)
+    if (this.selectedVineStrandId === undefined) return { deleted: false }
+    const res = removeVineStrand(base, this.selectedVineStrandId)
+    if (!res.deleted) return res
+    this.pushUndo(this.snapshot())
+    this.selectedVineStrandId = res.paths[0]?.id
+    this.selectedVinePointIdx = 0
+    this.host.setVinePaths(res.paths, true)
+    this.refresh()
+    this.host.onStateChange?.()
+    return { deleted: true }
+  }
+
+  removeSelectedVinePoint(): { deleted: boolean; reason?: string } {
+    if (!this.host.setVinePaths) return { deleted: false }
+    const spec = this.host.spec()
+    if (spec.kind !== 'vine') return { deleted: false }
+    const base = materializeVinePaths(spec, this.host.resolvedVinePaths?.())
+    this.ensureSelectedVineSelection(base)
+    if (this.selectedVineStrandId === undefined || this.selectedVinePointIdx === undefined) {
+      return { deleted: false, reason: '请先选中一个控制点' }
+    }
+    const res = deleteVineControlPoint(base, this.selectedVineStrandId, this.selectedVinePointIdx)
+    if (!res.deleted) return res
+    this.pushUndo(this.snapshot())
+    const strand = res.paths.find(p => p.id === this.selectedVineStrandId)
+    if (strand) {
+      this.selectedVinePointIdx = Math.min(this.selectedVinePointIdx, Math.max(0, strand.controlPoints.length - 1))
+    }
+    this.host.setVinePaths(res.paths, true)
+    this.refresh()
+    this.host.onStateChange?.()
+    return { deleted: true }
+  }
+
+  resetVinePaths() {
+    if (!this.host.setVinePaths) return
+    const spec = this.host.spec()
+    if (spec.kind !== 'vine') return
+    if (!spec.vine?.paths?.length) return
+    this.pushUndo(this.snapshot())
+    this.selectedVineStrandId = undefined
+    this.selectedVinePointIdx = undefined
+    this.host.setVinePaths([], true)
+    this.refresh()
+    this.host.onStateChange?.()
+  }
+
   private onKeyDown = (e: KeyboardEvent) => {
     if (e.defaultPrevented) return
     const tag = (e.target as HTMLElement | null)?.tagName
     if (!this.enabled || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
     if (this.host.canHandleShortcuts && !this.host.canHandleShortcuts()) return
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+      if (this.host.shouldHandleUndoShortcut && !this.host.shouldHandleUndoShortcut()) return
       if (this.undo()) {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+      }
+      return
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+      if (this.host.shouldHandleRedoShortcut && !this.host.shouldHandleRedoShortcut()) return
+      if (this.redo()) {
         e.preventDefault()
         e.stopImmediatePropagation()
       }
@@ -890,6 +1192,12 @@ export class CrownEditor {
       } else if (this.subMode === 'leaves') {
         if (this.selectedLeafClumpId !== undefined) {
           this.removeSelectedLeafClump()
+          e.preventDefault()
+          e.stopImmediatePropagation()
+        }
+      } else if (this.subMode === 'vine-path') {
+        const res = this.removeSelectedVinePoint()
+        if (res.deleted) {
           e.preventDefault()
           e.stopImmediatePropagation()
         }
@@ -945,17 +1253,34 @@ export class CrownEditor {
     }
   }
 
-  /** Rebuild 3D guides, crown handles, leaf sculpting gizmos, normal vectors/gizmos, and SpeedTree SVG gizmos. */
+  private clearVineVisuals() {
+    for (const grp of [this.vineSplinesGroup, this.vineHandlesGroup]) {
+      for (const child of [...grp.children]) {
+        grp.remove(child)
+        const geo = (child as Mesh | Line).geometry
+        if (geo && geo !== this.knobGeo) geo.dispose()
+      }
+    }
+  }
+
+  /** Rebuild 3D guides, crown handles, leaf sculpting gizmos, normal vectors/gizmos, vine paths, and SpeedTree SVG gizmos. */
   refresh(handles = this.dragHandles ?? this.host.spec().handles) {
     this.cachedSkeleton = this.host.skeleton?.()
     if (!this.enabled) return
     const spec = { ...this.host.spec(), handles }
-    if (this.isGroundKind && this.subMode === 'nodes') this.subMode = 'crown'
+    if (spec.kind === 'vine' && (this.subMode === 'nodes' || this.subMode === 'crown')) {
+      this.subMode = 'vine-path'
+    } else if (spec.kind !== 'vine' && this.subMode === 'vine-path') {
+      this.subMode = this.isGroundKind ? 'crown' : 'nodes'
+    } else if (this.isGroundKind && this.subMode === 'nodes') {
+      this.subMode = 'crown'
+    }
 
     this.crownGroup.visible = this.subMode === 'crown'
     this.nodeGroup.visible = this.subMode === 'nodes'
     this.leafGroup.visible = this.subMode === 'leaves'
     this.normalGroup.visible = this.subMode === 'normals'
+    this.vineGroup.visible = this.subMode === 'vine-path'
     this.overlay.hidden = this.subMode !== 'nodes' && this.subMode !== 'crown'
     this.svg.style.display = this.subMode === 'nodes' ? '' : 'none'
 
@@ -968,11 +1293,57 @@ export class CrownEditor {
     } else if (this.subMode === 'normals') {
       this.refreshNormals(spec)
       this.host.selectedBranch?.(undefined)
+    } else if (this.subMode === 'vine-path') {
+      this.refreshVinePaths(spec)
+      this.host.selectedBranch?.(undefined)
     } else {
       this.refreshNodes()
     }
     this.group.updateMatrixWorld(true)
     this.syncOverlayGeometry(true)
+  }
+
+  private refreshVinePaths(spec: TreeSpec) {
+    this.clearVineVisuals()
+    const paths = this.getActiveVinePaths()
+    this.ensureSelectedVineSelection(paths)
+    const knobSize = Math.max(0.036, Math.min(0.08, (spec.trunk.height || 2.8) * 0.018))
+
+    for (const strand of paths) {
+      const isActiveStrand = strand.id === this.selectedVineStrandId
+      if (strand.controlPoints.length >= 2) {
+        const pts3 = strand.controlPoints.map(p => new Vector3(p[0], p[1], p[2]))
+        const curve = new CatmullRomCurve3(pts3, false, 'centripetal', 0.45)
+        const sampled = curve.getPoints(Math.max(16, strand.controlPoints.length * 6))
+        const lineGeo = new BufferGeometry().setFromPoints(sampled)
+        const line = new Line(lineGeo, isActiveStrand ? this.matVineSplineActive : this.matVineSplineInactive)
+        line.renderOrder = isActiveStrand ? 999 : 996
+        line.userData.exportIgnore = true
+        this.vineSplinesGroup.add(line)
+      }
+      for (let i = 0; i < strand.controlPoints.length; i++) {
+        const pt = strand.controlPoints[i]
+        const isSel = isActiveStrand && i === this.selectedVinePointIdx
+        const isHov = this.hoveredVinePoint?.strandId === strand.id && this.hoveredVinePoint.pointIdx === i
+        const mat = isSel
+          ? this.matVinePtSelected
+          : isHov
+            ? this.matVinePtHover
+            : isActiveStrand
+              ? this.matVinePt
+              : this.matVinePtInactive
+        const knob = new Mesh(this.knobGeo, mat)
+        knob.position.set(pt[0], pt[1], pt[2])
+        knob.scale.setScalar(knobSize * (isSel ? 1.38 : isHov ? 1.24 : isActiveStrand ? 1.0 : 0.85))
+        knob.renderOrder = isSel ? 1020 : isHov ? 1015 : isActiveStrand ? 1005 : 1001
+        knob.userData = {
+          exportIgnore: true,
+          vineStrandId: strand.id,
+          vinePointIdx: i,
+        }
+        this.vineHandlesGroup.add(knob)
+      }
+    }
   }
 
   private refreshLeaves(spec: TreeSpec) {
@@ -1629,8 +2000,95 @@ export class CrownEditor {
     return hits
   }
 
+  private pickVinePointAtClient(clientX: number, clientY: number): { strandId: number; pointIdx: number; knob: Mesh; camDist: number } | undefined {
+    this.group.updateMatrixWorld(true)
+    const rect = this.viewer.renderer.domElement.getBoundingClientRect()
+    this.pointer.set((clientX - rect.left) / rect.width * 2 - 1, -(clientY - rect.top) / rect.height * 2 + 1)
+    this.raycaster.setFromCamera(this.pointer, this.viewer.camera)
+
+    const knobs = this.vineHandlesGroup.children.filter((c): c is Mesh => c instanceof Mesh && c.userData.vineStrandId !== undefined)
+    if (!knobs.length) return undefined
+    const rayHits = new Set(this.raycaster.intersectObjects(knobs, false).map(h => h.object))
+    const sx = clientX - rect.left
+    const sy = clientY - rect.top
+    const camPos = this.viewer.camera.position
+    const candidates: { strandId: number; pointIdx: number; knob: Mesh; camDist: number; screenDist: number }[] = []
+
+    for (const knob of knobs) {
+      const strandId = knob.userData.vineStrandId as number
+      const pointIdx = knob.userData.vinePointIdx as number
+      const scr = this.projectLocalToStage(knob.position)
+      if (scr.z < -1 || scr.z > 1) continue
+      const screenDist = Math.hypot(scr.x - sx, scr.y - sy)
+      if (rayHits.has(knob) || screenDist <= 18) {
+        const worldPos = knob.getWorldPosition(new Vector3())
+        candidates.push({ strandId, pointIdx, knob, camDist: worldPos.distanceTo(camPos), screenDist })
+      }
+    }
+    candidates.sort((a, b) => (a.camDist - b.camDist) || (a.screenDist - b.screenDist))
+    return candidates[0]
+  }
+
+  private raycastVineSurface(e: PointerEvent): { point: Vector3; normal: Vector3 } | undefined {
+    const ray = this.ray(e)
+    const hostObj = this.host.vineHostObject?.()
+    if (hostObj) {
+      const hostMeshes: Mesh[] = []
+      const woodMeshes: Mesh[] = []
+      hostObj.traverse(o => {
+        if (o instanceof Mesh && o.visible) {
+          hostMeshes.push(o)
+          if (o.userData?.role === 'wood') woodMeshes.push(o)
+        }
+      })
+      const targets = (this.host.spec().vine?.hostKind === 'tree' && woodMeshes.length > 0) ? woodMeshes : hostMeshes
+      if (targets.length > 0) {
+        const hit = ray.intersectObjects(targets, false)[0]
+        if (hit) {
+          const n = hit.face ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld).normalize() : new Vector3(0, 1, 0)
+          return { point: hit.point.clone(), normal: n }
+        }
+      }
+    }
+    const foliageObj = this.host.foliageObject?.()
+    if (foliageObj) {
+      const stemMeshes: Mesh[] = []
+      foliageObj.traverse(o => {
+        if (o instanceof Mesh && o.visible && o.userData?.role === 'wood') stemMeshes.push(o)
+      })
+      if (stemMeshes.length > 0) {
+        const hit = ray.intersectObjects(stemMeshes, false)[0]
+        if (hit) {
+          const n = hit.face ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld).normalize() : new Vector3(0, 1, 0)
+          return { point: hit.point.clone(), normal: n }
+        }
+      }
+    }
+    return undefined
+  }
+
   private onCanvasHover = (e: PointerEvent) => {
-    if (!this.enabled || this.dragGizmo || this.dragSpline || this.dragRoot || this.dragNormalCenter || this.dragNormalBrush || this.dragLeafClump || this.dragLeafBrush || this.dragCrown) return
+    if (!this.enabled || this.dragGizmo || this.dragSpline || this.dragRoot || this.dragNormalCenter || this.dragNormalBrush || this.dragLeafClump || this.dragLeafBrush || this.dragCrown || this.dragVinePoint) return
+    if (this.subMode === 'vine-path') {
+      const hit = this.pickVinePointAtClient(e.clientX, e.clientY)
+      const nextHov = hit ? { strandId: hit.strandId, pointIdx: hit.pointIdx } : undefined
+      if (nextHov?.strandId !== this.hoveredVinePoint?.strandId || nextHov?.pointIdx !== this.hoveredVinePoint?.pointIdx) {
+        this.hoveredVinePoint = nextHov
+        this.refreshVinePaths(this.host.spec())
+      }
+      if (hit) {
+        const rect = this.viewer.renderer.domElement.getBoundingClientRect()
+        this.hoverBadge.textContent = `藤蔓 #${hit.strandId} · 控制点 #${hit.pointIdx + 1}（拖动塑形）`
+        this.hoverBadge.style.left = `${(e.clientX - rect.left + 14).toFixed(0)}px`
+        this.hoverBadge.style.top = `${(e.clientY - rect.top - 10).toFixed(0)}px`
+        this.hoverBadge.hidden = false
+        this.viewer.renderer.domElement.style.cursor = 'grab'
+      } else {
+        this.hoverBadge.hidden = true
+        this.viewer.renderer.domElement.style.cursor = this.vineTool === 'add' ? 'crosshair' : ''
+      }
+      return
+    }
     if (this.subMode === 'leaves') {
       const hitClump = this.pickLeafClumpKnob(e)
       if (hitClump) {
@@ -1734,11 +2192,87 @@ export class CrownEditor {
     this.hoverBadge.hidden = true
     this.normalCursorMesh.visible = false
     this.leafCursorMesh.visible = false
+    if (this.hoveredVinePoint) {
+      this.hoveredVinePoint = undefined
+      if (this.enabled && this.subMode === 'vine-path') this.refreshVinePaths(this.host.spec())
+    }
   }
 
   private onCanvasDown = (e: PointerEvent) => {
     if (!this.enabled || e.button !== 0) return
     this.group.updateMatrixWorld(true)
+
+    if (this.subMode === 'vine-path') {
+      const spec = this.host.spec()
+      if (spec.kind !== 'vine' || !this.host.setVinePaths) return
+      if (this.vineTool === 'add' || e.shiftKey) {
+        e.stopImmediatePropagation()
+        e.preventDefault()
+        const snap = this.snapshot()
+        const base = materializeVinePaths(spec, this.host.resolvedVinePaths?.())
+        this.ensureSelectedVineSelection(base)
+        const targetStrandId = this.selectedVineStrandId ?? base[0]?.id ?? 1
+        const surf = this.raycastVineSurface(e)
+        let worldPt: Vector3 | undefined
+        if (surf) {
+          const offset = (spec.vine?.stemRadius ?? 0.025) * (0.95 + (spec.vine?.surfaceClearance ?? 0.35))
+          worldPt = surf.point.clone().addScaledVector(surf.normal, offset)
+        } else {
+          // Camera-facing plane fallback at selected strand midpoint or host center
+          const strand = base.find(p => p.id === targetStrandId)
+          const midPt = strand && strand.controlPoints.length > 0
+            ? new Vector3(...strand.controlPoints[Math.floor(strand.controlPoints.length * 0.5)])
+            : new Vector3(0, 1.3, 0)
+          const anchorWorld = this.group.localToWorld(midPt)
+          const camDir = new Vector3()
+          this.viewer.camera.getWorldDirection(camDir)
+          const fallbackPlane = new Plane().setFromNormalAndCoplanarPoint(camDir, anchorWorld)
+          const planeHit = new Vector3()
+          if (this.ray(e).ray.intersectPlane(fallbackPlane, planeHit)) {
+            worldPt = planeHit
+          }
+        }
+        if (worldPt) {
+          const localPt = this.group.worldToLocal(worldPt)
+          const res = insertVineControlPoint(base, targetStrandId, [localPt.x, Math.max(0.01, localPt.y), localPt.z], this.vineInsertMode)
+          this.pushUndo(snap)
+          this.selectedVineStrandId = res.strandId
+          this.selectedVinePointIdx = res.insertedIndex
+          this.host.setVinePaths(res.paths, true)
+          this.refresh()
+          this.host.onStateChange?.()
+        }
+        return
+      }
+      const hitPt = this.pickVinePointAtClient(e.clientX, e.clientY)
+      if (hitPt) {
+        e.stopImmediatePropagation()
+        e.preventDefault()
+        this.selectedVineStrandId = hitPt.strandId
+        this.selectedVinePointIdx = hitPt.pointIdx
+        const camDir = new Vector3()
+        this.viewer.camera.getWorldDirection(camDir)
+        const worldPos = hitPt.knob.getWorldPosition(new Vector3())
+        const plane = new Plane().setFromNormalAndCoplanarPoint(camDir, worldPos)
+        const onPlane = new Vector3()
+        this.ray(e).ray.intersectPlane(plane, onPlane)
+        const startPaths = materializeVinePaths(spec, this.host.resolvedVinePaths?.())
+        this.dragVinePoint = {
+          strandId: hitPt.strandId,
+          pointIdx: hitPt.pointIdx,
+          plane,
+          grab: worldPos.clone().sub(onPlane),
+          startPaths,
+          snapshot: this.snapshot(),
+          moved: false,
+        }
+        this.viewer.controls.enabled = false
+        this.refreshVinePaths(spec)
+        this.host.onStateChange?.()
+        return
+      }
+      return
+    }
 
     if (this.subMode === 'nodes') {
       // Allow free camera orbiting on drag; short click selects a branch in 3D!
@@ -2191,6 +2725,36 @@ export class CrownEditor {
       return
     }
 
+    if (this.dragVinePoint && this.host.setVinePaths) {
+      const dv = this.dragVinePoint
+      const spec = this.host.spec()
+      let worldPt: Vector3 | undefined
+      const surf = this.raycastVineSurface(e)
+      if (surf) {
+        const offset = (spec.vine?.stemRadius ?? 0.025) * (0.95 + (spec.vine?.surfaceClearance ?? 0.35))
+        worldPt = surf.point.clone().addScaledVector(surf.normal, offset)
+      } else {
+        const planeHit = new Vector3()
+        if (this.ray(e).ray.intersectPlane(dv.plane, planeHit)) {
+          worldPt = planeHit.add(dv.grab)
+        }
+      }
+      if (!worldPt) return
+      this.group.updateMatrixWorld(true)
+      const localPt = this.group.worldToLocal(worldPt)
+      const clamped: XYZ = [
+        clamp(localPt.x, -30, 30),
+        clamp(localPt.y, 0.01, 30),
+        clamp(localPt.z, -30, 30),
+      ]
+      const next = updateVineControlPoint(dv.startPaths, dv.strandId, dv.pointIdx, clamped)
+      dv.moved = true
+      this.host.setVinePaths(next, false)
+      this.refreshVinePaths({ ...spec, vine: { ...spec.vine!, paths: next } })
+      this.host.onStateChange?.()
+      return
+    }
+
     if (this.dragCrown && this.dragHandles) {
       if (!this.dragCrown.moved && Math.hypot(e.clientX - this.dragCrown.startX, e.clientY - this.dragCrown.startY) <= 2) return
       this.dragCrown.moved = true
@@ -2297,6 +2861,20 @@ export class CrownEditor {
       return
     }
 
+    if (this.dragVinePoint) {
+      const dv = this.dragVinePoint
+      this.dragVinePoint = undefined
+      this.viewer.controls.enabled = true
+      if (dv.moved && this.host.setVinePaths) {
+        this.pushUndo(dv.snapshot)
+        const cur = cloneVinePaths(this.host.spec().vine?.paths)
+        this.host.setVinePaths(cur, true)
+      }
+      this.refresh()
+      this.host.onStateChange?.()
+      return
+    }
+
     if (this.clickCandidate) {
       const cand = this.clickCandidate
       this.clickCandidate = undefined
@@ -2347,8 +2925,25 @@ export class CrownEditor {
     return { x: pt.clientX, y: pt.clientY }
   }
 
+  /** Client-space position of a vine path control point on the active strand (for E2E & UI). */
+  vineControlPointScreen(pointIdx: number, strandId?: number) {
+    const paths = this.getActiveVinePaths()
+    if (!paths.length) return undefined
+    this.ensureSelectedVineSelection(paths)
+    const strand = strandId !== undefined
+      ? paths.find(p => p.id === strandId)
+      : (paths.find(p => p.id === this.selectedVineStrandId) ?? paths[0])
+    if (!strand || pointIdx < 0 || pointIdx >= strand.controlPoints.length) return undefined
+    this.group.updateMatrixWorld(true)
+    const pt = this.projectLocalToStage(v3(strand.controlPoints[pointIdx]))
+    return { x: pt.clientX, y: pt.clientY }
+  }
+
   /** Client-space position of a crown handle (used by automated UI checks). */
   screenPosition(id: number) {
+    if (this.subMode === 'vine-path' && this.host.spec().kind === 'vine') {
+      return this.vineControlPointScreen(id)
+    }
     const h = this.host.spec().handles.find(x => x.id === id)
     if (!h) return undefined
     this.group.updateMatrixWorld(true)
@@ -2413,6 +3008,7 @@ export class CrownEditor {
     this.clearSelectTube()
     this.clearNormalZones()
     this.clearLeafVisuals()
+    this.clearVineVisuals()
     foliageNormalView.uNormalDebug.value = 0
     this.wire.geometry.dispose(); this.wire.material.dispose()
     this.shell.geometry.dispose(); this.shell.material.dispose()
@@ -2427,6 +3023,8 @@ export class CrownEditor {
     this.matLeafZone.dispose(); this.matLeafZoneSel.dispose()
     this.matLeafBrushDensify.dispose(); this.matLeafBrushPrune.dispose()
     this.matLeafBrushScale.dispose(); this.matLeafBrushTint.dispose(); this.leafCursorMat.dispose()
+    this.matVineSplineActive.dispose(); this.matVineSplineInactive.dispose()
+    this.matVinePt.dispose(); this.matVinePtSelected.dispose(); this.matVinePtHover.dispose(); this.matVinePtInactive.dispose()
     this.knobGeo.dispose(); this.zoneGeo.dispose()
     this.matShape.dispose(); this.matBackShape.dispose(); this.matHover.dispose()
     this.matSelected.dispose(); this.matBare.dispose()

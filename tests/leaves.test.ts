@@ -3,7 +3,7 @@ import { Vector3 } from 'three'
 import { defaults, seeds, speciesList } from '../src/broadleaf/config'
 import { buildGrowth } from '../src/broadleaf/growth'
 import {
-  defaultLeafParams, envelopeNormal, envelopeRadius, generateLeafCards, leafRules, parseLeafParams,
+  buildCardGeometry, defaultLeafParams, envelopeNormal, envelopeRadius, generateLeafCards, leafRules, parseLeafParams,
 } from '../src/broadleaf/leaves'
 
 const growthOf = (species: typeof speciesList[number], seed = seeds[species][0]) => buildGrowth(defaults(species, seed))
@@ -108,5 +108,80 @@ describe('leaf card distribution', () => {
     const { geometry, cards } = generateLeafCards(growthOf('open'), { ...defaultLeafParams, atlasCols: 2, atlasRows: 2 })
     expect(new Set(cards.map(card => card.cell)).size).toBe(4)
     for (const value of geometry.getAttribute('uv').array) expect(value).toBeLessThanOrEqual(1)
+  })
+
+  it('computes soft clump field normals matching analytical Gaussian gradient, handles saddle align < 0, d2Scratch shrink reuse, and atlasCols: 0', () => {
+    const env = {
+      center: new Vector3(0, 2, 0),
+      radii: new Vector3(2, 2, 2),
+      clumps: [
+        { center: new Vector3(-1, 2, 0), sigma: 0.8, radii: new Vector3(1, 1, 1), yaw: 0, direction: new Vector3(1, 0, 0), density: 1, shade: 0 },
+        { center: new Vector3(1, 2, 0), sigma: 1.2, radii: new Vector3(1, 1, 1), yaw: 0, direction: new Vector3(1, 0, 0), density: 1, shade: 0 },
+      ],
+    }
+    const point = new Vector3(-1.5, 2.7, 0.3)
+    const crown = envelopeNormal(env, point, 'crown')
+    const clumps = envelopeNormal(env, point, 'clumps')
+    expect(clumps.length()).toBeCloseTo(1, 6)
+    expect(clumps.dot(crown)).toBeGreaterThan(0.3)
+
+    // Exact analytical log-space Gaussian gradient check:
+    // G(x) = -sum_i exp(-|x - c_i|^2 / sigma_i^2), grad(-G) = sum_i (x - c_i) * w_i
+    const d2s = env.clumps.map(cl => point.distanceToSquared(cl.center) / (cl.sigma * cl.sigma))
+    const best = Math.min(...d2s)
+    const expectedField = new Vector3()
+    env.clumps.forEach((cl, idx) => {
+      const w = Math.exp(-(d2s[idx] - best)) / (cl.sigma * cl.sigma)
+      expectedField.addScaledVector(point.clone().sub(cl.center), w)
+    })
+    expectedField.normalize()
+    const expectedBlended = crown.clone().multiplyScalar(0.30).addScaledVector(expectedField, 0.70).normalize()
+    expect(clumps.distanceTo(expectedBlended)).toBeLessThan(1e-6)
+
+    // True saddle point where analytical field opposes crown normal (align < 0)
+    const saddle = new Vector3(-0.3, 2.05, 0)
+    const saddleCrown = envelopeNormal(env, saddle, 'crown')
+    const saddleNormal = envelopeNormal(env, saddle, 'clumps')
+    expect(saddleNormal.length()).toBeCloseTo(1, 6)
+    expect(saddleNormal.dot(saddleCrown)).toBeGreaterThan(0.35)
+
+    // Shrinking clumpCount (5 -> 2) must not leak stale d2Scratch entries
+    const fiveEnv = {
+      center: new Vector3(0, 2, 0),
+      radii: new Vector3(2, 2, 2),
+      clumps: [0, 1, 2, 3, 4].map(i => ({
+        center: new Vector3(-2 + i, 2, 0),
+        sigma: 0.7,
+        radii: new Vector3(1, 1, 1),
+        yaw: 0,
+        direction: new Vector3(1, 0, 0),
+        density: 1,
+        shade: 0,
+      })),
+    }
+    expect(envelopeNormal(fiveEnv, point, 'clumps').length()).toBeCloseTo(1, 6)
+    expect(envelopeNormal(env, point, 'clumps').distanceTo(expectedBlended)).toBeLessThan(1e-6)
+
+    // atlasCols: 0 / atlasRows: 0 direct-caller guard never produces NaN UVs
+    const g = growthOf('open')
+    const { cards } = generateLeafCards(g, defaultLeafParams)
+    const zeroAtlasGeo = buildCardGeometry(cards.slice(0, 2), env, { ...defaultLeafParams, atlasCols: 0, atlasRows: 0 })
+    const uvArr = zeroAtlasGeo.getAttribute('uv').array
+    for (let i = 0; i < uvArr.length; i++) {
+      expect(Number.isFinite(uvArr[i])).toBe(true)
+    }
+    zeroAtlasGeo.dispose()
+
+    for (const cardType of ['drape', 'quad'] as const) {
+      const zeroGen = generateLeafCards(g, { ...defaultLeafParams, cardType, atlasCols: 0, atlasRows: 0 })
+      const uvs = zeroGen.geometry.getAttribute('uv').array
+      expect(uvs.length).toBeGreaterThan(0)
+      for (let i = 0; i < uvs.length; i++) {
+        expect(Number.isFinite(uvs[i])).toBe(true)
+        expect(uvs[i]).toBeGreaterThanOrEqual(0)
+        expect(uvs[i]).toBeLessThanOrEqual(1)
+      }
+      zeroGen.geometry.dispose()
+    }
   })
 })

@@ -7,7 +7,11 @@ import {
   type TextureGraph, type VectorLeafInstance, type VectorStem,
 } from './types'
 
-const validSlots = new Set<string>(editableTextureSlots)
+let cachedValidSlots: Set<string> | undefined
+function getValidSlots(): Set<string> {
+  if (!cachedValidSlots) cachedValidSlots = new Set<string>(editableTextureSlots)
+  return cachedValidSlots
+}
 const validCategories = new Set<TextureCategory>(['leaf', 'bark', 'needle', 'flower', 'grass', 'other'])
 
 export const defaultBarkGradient: GradientStop[] = [
@@ -845,7 +849,7 @@ export function validateTextureGraph(graph: TextureGraph): GraphValidationResult
   if (graph.schemaVersion !== 1 && graph.schemaVersion !== 2) {
     errors.push(`不支持的 schemaVersion: ${String(graph.schemaVersion)}（仅支持 1 或 2）`)
   }
-  if (!validSlots.has(graph.targetSlot)) errors.push(`无效贴图槽位: ${String(graph.targetSlot)}`)
+  if (!getValidSlots().has(graph.targetSlot)) errors.push(`无效贴图槽位: ${String(graph.targetSlot)}`)
   if (graph.resolution !== 256 && graph.resolution !== 512 && graph.resolution !== 1024) {
     errors.push(`无效分辨率: ${String(graph.resolution)}`)
   }
@@ -949,7 +953,7 @@ export function parseTextureGraph(raw: unknown, options: ParseTextureGraphOption
   }
   const strict = Boolean(options.strict)
   const name = typeof o.name === 'string' && o.name.trim() ? o.name.trim().slice(0, 80) : '未命名贴图'
-  const targetSlot: EditableTextureSlot = typeof o.targetSlot === 'string' && validSlots.has(o.targetSlot)
+  const targetSlot: EditableTextureSlot = typeof o.targetSlot === 'string' && getValidSlots().has(o.targetSlot)
     ? o.targetSlot as EditableTextureSlot
     : 'leaf'
   const category: TextureCategory = typeof o.category === 'string' && validCategories.has(o.category as TextureCategory)

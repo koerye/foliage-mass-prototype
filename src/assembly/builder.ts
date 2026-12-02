@@ -2,10 +2,12 @@
 // Delegates ALL tree generation through the single unified 6-stage `buildTree()` pipeline in `src/tree/assemble.ts`
 // (zero external foliage/bark post-mutations!), keeping Tree Studio <-> Scene Studio 100% identical and fully parametric.
 import {
-  Box3, CanvasTexture, DataTexture, Group, LinearMipmapLinearFilter, LOD, MathUtils, Mesh,
+  Box3, CanvasTexture, DataTexture, Group, LinearMipmapLinearFilter, LOD, MathUtils, Matrix4, Mesh,
   MeshStandardMaterial, NoColorSpace, RGBAFormat, SRGBColorSpace, Vector2, type Object3D, type Texture,
 } from 'three'
 import { buildAiScene, type AiSceneSpec, type LeafTextureSource } from '../ai/scene'
+import { buildClayAsset } from '../clay/assemble'
+import { parseClaySpec, type ClayAssetSpec } from '../clay/spec'
 import { loadDefaultPhotoCraftPbrLayers, type ExternalPbrLayers } from '../rock-v2/photocraft-pbr'
 import { buildRouteCRock } from '../rock-v2/poly-csg'
 import { bakePolyCsgPbr, unwrapPolyCsgUvCharts } from '../rock-v2/poly-pbr'
@@ -14,10 +16,17 @@ import { makeRockMaterial } from '../rock/material'
 import type { RockSpec } from '../rock/spec'
 import { decodeSavedTextureMap } from '../studio/texture-serialize'
 import type { EditableTextureSlot, TextureRegistry } from '../studio/texture-slots'
-import { buildTree, type TreeAsset, type TreeTextures } from '../tree/assemble'
+import { buildTree, type BuildTreeOptions, type TreeAsset, type TreeTextures } from '../tree/assemble'
 import { optimizeAt } from '../tree/optimize'
 import type { BarkStyle, TreeForm, TreeSpec } from '../tree/spec'
-import { parsePolyCRockSpec, type AssemblyBarkStyle, type AssemblyCategory, type AssemblyItem, type PolyCRockSpec } from './spec'
+import { buildHostMeshIndexFromObject, type HostMeshIndex } from '../tree/vine-host'
+import { parseHostGlbArrayBuffer } from '../tree/vine-host-import'
+import { buildVineWallHost } from '../tree/vine-wall'
+import { base64ToArrayBuffer, getGlbHostBinary, registerMemoryGlbHost } from './glb-host-store'
+import {
+  parseGlbHostSpec, parsePolyCRockSpec, parseWallHostSpec,
+  type AssemblyBarkStyle, type AssemblyCategory, type AssemblyItem, type PolyCRockSpec,
+} from './spec'
 
 export interface BuiltAssemblyInstance {
   id: string
@@ -31,6 +40,10 @@ export interface BuiltAssemblyInstance {
   lodTriangles?: readonly number[]
   /** Returns triangle count of the currently active LOD level (or full LOD0 triangles when LOD is off). */
   activeTriangles(): number
+  /** Fast in-place remesh for vine path/parameter edits without tearing down wrapper. */
+  updateTreeSpec?(nextSpec: TreeSpec): boolean
+  /** Un-transformed local bounding box measured strictly on LOD0. */
+  bounds?: Box3
   localMinY: number
   triangles: number
   dispose(): void
@@ -39,6 +52,9 @@ export interface BuiltAssemblyInstance {
 export interface BuildAssemblyItemOptions {
   /** Mounts 3-level shared-material `THREE.LOD` (0m / 18m / 36m) on `kind === 'tree'` items. */
   distantLod?: boolean
+  hostObject?: Object3D
+  hostIndex?: HostMeshIndex
+  hostTargetMatrix?: Matrix4
 }
 
 function countTriangles(root: Object3D): number {
@@ -160,11 +176,13 @@ export function buildAssemblyTreeAsset(
   appearance: AssemblyTreeAppearance,
   baseTextures: TreeTextures,
   _barkTemplates?: Partial<Record<AssemblyBarkStyle, Texture>>,
+  treeBuildOpts?: Pick<BuildTreeOptions, 'hostObject' | 'hostIndex'>,
 ): TreeAsset {
   const resolvedSpec = resolveAssemblyTreeSpec(treeSpec, appearance)
   const texView = buildTreeTextureView(baseTextures, appearance.leafTexture, appearance.customMap)
   return buildTree(resolvedSpec, texView, {
     leafTextureOverride: Boolean((appearance.leafTexture && appearance.leafTexture !== 'auto') || appearance.customMap?.leaf),
+    ...(treeBuildOpts ?? {}),
   })
 }
 
@@ -214,6 +232,8 @@ export async function buildAssemblyItem(
   let lod: LOD | undefined
   let lodTriangles: number[] | undefined
   let disposeInner: () => void
+  let treeAssetRef: TreeAsset | undefined
+  let clayBounds: Box3 | undefined
 
   if (item.kind === 'rock') {
     const rockSpec = item.payload as RockSpec
@@ -235,32 +255,43 @@ export async function buildAssemblyItem(
       notchDepth: c2Spec.notchDepth,
     })
     const isMossyTerrace = c2Spec.preset === 'terraced-moss-bluff-c2'
+    const isLimestone = c2Spec.preset === 'limestone-pebble-c2'
+    const isTerracotta = c2Spec.preset === 'terracotta-monolith-c2'
     let externalPbr: ExternalPbrLayers | undefined
-    if (c2Spec.mode === 'photocraft-pbr') {
+    if (c2Spec.mode === 'photocraft-pbr' && !isLimestone && !isTerracotta) {
       try {
         externalPbr = await loadDefaultPhotoCraftPbrLayers()
       } catch {
         // Headless Node test environment without image decoder falls back cleanly
       }
     }
-    const uv = unwrapPolyCsgUvCharts(c2, { atlasSize: 512, gutterPx: isMossyTerrace ? 6 : 10 })
+    const uv = unwrapPolyCsgUvCharts(c2, {
+      atlasSize: 512,
+      gutterPx: (isMossyTerrace || isLimestone || isTerracotta) ? 6 : 10,
+      ...(isLimestone ? { mergeCreaseDeg: 42, shadingCreaseDeg: 32 } : {}),
+    })
     const baked = bakePolyCsgPbr(c2, uv, {
       size: 512,
       mode: externalPbr ? c2Spec.mode : (c2Spec.mode === 'photocraft-pbr' ? 'shallow-detail' : c2Spec.mode),
       baseColorHex: c2Spec.baseColor,
-      dilationPasses: isMossyTerrace ? 8 : 14,
-      aoRays: isMossyTerrace ? 10 : 16,
+      dilationPasses: (isMossyTerrace || isLimestone || isTerracotta) ? 8 : 14,
+      aoRays: (isMossyTerrace || isLimestone || isTerracotta) ? 10 : 16,
       seed: c2Spec.seed,
       strataStrength: c2Spec.strataStrength,
+      surfaceStyle: isLimestone ? 'soft-limestone' : isTerracotta ? 'terracotta-monolith' : 'default',
       ...(isMossyTerrace ? { mossTop: true, mossColorHex: '#68a624' } : {}),
       ...(externalPbr ? { externalPbr } : {}),
     })
     const geo = uv.toBufferGeometry()
     const tag = c2Spec.preset === 'terraced-moss-bluff-c2'
       ? 'TerracedMossBluff'
-      : c2Spec.preset === 'block-bluff-c2'
-        ? 'BlockBluff'
-        : 'SandstoneLedge'
+      : c2Spec.preset === 'limestone-pebble-c2'
+        ? 'LimestonePebble'
+        : c2Spec.preset === 'terracotta-monolith-c2'
+          ? 'TerracottaMonolith'
+          : c2Spec.preset === 'block-bluff-c2'
+            ? 'BlockBluff'
+            : 'SandstoneLedge'
     const mapTex = makePolyCPbrTexture(baked.albedo, baked.size, true, `RockC2_${tag}_BaseColor`)
     const normTex = makePolyCPbrTexture(baked.normal, baked.size, false, `RockC2_${tag}_Normal`)
     const aoTex = makePolyCPbrTexture(baked.ao, baked.size, false, `RockC2_${tag}_AO`)
@@ -296,6 +327,63 @@ export async function buildAssemblyItem(
       aoTex.dispose()
       roughTex.dispose()
     }
+  } else if (item.kind === 'wall-host') {
+    const wallSpec = parseWallHostSpec(item.payload)
+    const built = buildVineWallHost(wallSpec)
+    wrapper.userData.isWallHost = true
+    wrapper.userData.assemblyKind = 'wall-host'
+    content = built.group
+    lod0Group = built.group
+    disposeInner = () => built.dispose()
+  } else if (item.kind === 'glb-host') {
+    const glbSpec = parseGlbHostSpec(item.payload)
+    let rec = await getGlbHostBinary(glbSpec.assetKey)
+    if (!rec && glbSpec.glbBase64) {
+      const buf = base64ToArrayBuffer(glbSpec.glbBase64)
+      registerMemoryGlbHost(glbSpec.assetKey, glbSpec.filename, buf)
+      rec = { assetKey: glbSpec.assetKey, filename: glbSpec.filename, buffer: buf }
+    }
+    if (!rec) {
+      throw new Error(`未找到宿主模型「${glbSpec.filename}」的缓存数据，请重新导入 .glb/.gltf 文件`)
+    }
+    const imported = await parseHostGlbArrayBuffer(rec.buffer, glbSpec.filename, {
+      targetHeight: glbSpec.normalizeHeight ?? 2.8,
+    })
+    wrapper.userData.isGlbHost = true
+    wrapper.userData.assemblyKind = 'glb-host'
+    imported.group.traverse(o => {
+      o.userData.isGlbHost = true
+      o.userData.assemblyKind = 'glb-host'
+    })
+    content = imported.group
+    lod0Group = imported.group
+    disposeInner = () => {
+      imported.group.traverse(o => {
+        if (!(o instanceof Mesh)) return
+        o.geometry?.dispose()
+        const mats = Array.isArray(o.material) ? o.material : [o.material]
+        for (const m of mats) {
+          if (!m) continue
+          for (const v of Object.values(m)) {
+            if (v && typeof v === 'object' && 'isTexture' in v && typeof (v as Texture).dispose === 'function') {
+              ;(v as Texture).dispose()
+            }
+          }
+          m.dispose()
+        }
+      })
+    }
+  } else if (item.kind === 'clay') {
+    const claySpec = parseClaySpec(item.payload as ClayAssetSpec)
+    const built = buildClayAsset(claySpec)
+    wrapper.userData.assemblyKind = 'clay'
+    wrapper.userData.clayArchetype = claySpec.archetype
+    // Preserve Clay pebbles/grass/props across Scene GLB export even when `excludeDecorations: true`
+    wrapper.userData.spec = { preset: claySpec.archetype }
+    content = built.group
+    lod0Group = built.group
+    clayBounds = built.bounds.clone()
+    disposeInner = () => built.dispose()
   } else if (item.kind === 'ai') {
     const aiSpec = item.payload as AiSceneSpec
     const built = buildAiScene(aiSpec, shared.registry.textures)
@@ -319,12 +407,19 @@ export async function buildAssemblyItem(
       customMap,
     }
     const resolvedSpec = resolveAssemblyTreeSpec(treeSpec, appearance)
+    const resolvedHostIndex = resolvedSpec.kind === 'vine'
+      ? (options?.hostIndex ?? (options?.hostObject ? buildHostMeshIndexFromObject(options.hostObject, options.hostTargetMatrix) : undefined))
+      : undefined
     const built = buildAssemblyTreeAsset(
       resolvedSpec,
       appearance,
       shared.registry.textures,
       shared.barkTemplates,
+      resolvedSpec.kind === 'vine' && (options?.hostObject || resolvedHostIndex)
+        ? { hostObject: options?.hostObject, hostIndex: resolvedHostIndex }
+        : undefined,
     )
+    treeAssetRef = built
     lod0Group = built.group
     lod0Group.userData.lodLevel = 0
 
@@ -387,25 +482,40 @@ export async function buildAssemblyItem(
   })
   wrapper.add(content)
 
-  // Measure un-transformed local min.y and full triangle count strictly on LOD0
-  const localMinY = measureLocalMinY(lod0Group)
-  const triangles = lodTriangles ? lodTriangles[0] : countTriangles(lod0Group)
+  // Measure un-transformed local bounds/min.y and full triangle count strictly on LOD0
+  const localBounds = clayBounds ?? new Box3().setFromObject((lod0Group.updateMatrixWorld(true), lod0Group))
+  const localMinY = clayBounds
+    ? (Number.isFinite(clayBounds.min.y) ? clayBounds.min.y : 0)
+    : measureLocalMinY(lod0Group)
+  let triangles = lodTriangles ? lodTriangles[0] : countTriangles(lod0Group)
   applyItemTransform(wrapper, item)
 
-  return {
+  const inst: BuiltAssemblyInstance = {
     id: item.id,
     wrapper,
     content,
     lod0Group,
     lod,
     lodTriangles,
+    bounds: localBounds,
     activeTriangles() {
       if (!lod || !lodTriangles) return triangles
       const lvl = lod.getCurrentLevel()
       return lodTriangles[lvl] ?? triangles
     },
+    ...(treeAssetRef ? {
+      updateTreeSpec(nextSpec: TreeSpec): boolean {
+        if (!treeAssetRef || lod) return false
+        const ok = treeAssetRef.remeshForOptimize(nextSpec)
+        if (!ok) return false
+        triangles = countTriangles(lod0Group)
+        inst.triangles = triangles
+        return true
+      },
+    } : {}),
     localMinY,
     triangles,
     dispose: disposeInner,
   }
+  return inst
 }

@@ -331,6 +331,9 @@
   - `npm run dist:win` 退出码 `0`（`tsc --noEmit && vite build` 2.24s + 产出目录版与便携单文件 `.exe`）。
   - 实机打包 `.exe`（`packaged: true`）通过真实 Stdio `mcp/server.mjs` 全链路 E2E 通过：自动拉起 `Vegetation Studio.exe` → `initialize` / `tools/list`（23 工具） → `tree_load_preset('bamboo-chibi')` + `tree_set_params({ 'bamboo.culmCount': 3 })`（10,050 面 / 2ms） → `studio_screenshot`（窗口 + 画布双截图） → `tree_export_glb`（575 KB 有效 `glTF` 二进制） → `scene_load_case('birch-meadow')` + `scene_add_item('lotus-floating', [1.8,0,1.4], scale=1.35)` → `scene_inspect` 校验 `scale=[1.35,1.35,1.35]` 与 17 资产并截屏视觉复核通过；验收截图与导出 GLB 见 `evidence/electron-mcp/`。
 
+## 2026-11-25 ~ 2026-12-02 正式版本汇总（v1.0.0 → v1.2.0）
+- 2026-11-25 至 2026-12-02 期间的正式版本变更（含 16 套风格化植物库、Rock Studio 路线 C2 显式布尔与 PhotoCraft PBR、生态分类/水底植物/攀爬藤蔓 M1–M5、Blender 一键桥接口 v1.1、3D 画线造树 `sketch.html`、独立粘土植物工作台 `clay.html` Route B 三层创作引擎与水密保型 QEM 实时减面/LOD、31 个 MCP 工具）已整理至根目录正式发布日志：[../CHANGELOG.md](../CHANGELOG.md)。
+
 ## 已知问题 / 限制
 - 全树尺度下，各插片方式之间的差别主要体现在密度和体积上；单看贴图效果需要用户自己的贴图验证。
 - 针叶灌木·刺柏 的主枝上扬，部分枝条会露在垂片上方（可调 枝条仰角 / 垂片长度）。
