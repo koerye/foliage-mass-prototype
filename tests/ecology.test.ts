@@ -29,8 +29,8 @@ function memoryStorage(): StorageLike {
 }
 
 describe('Ecological Taxonomy & Classification (M2)', () => {
-  it('classifies all 69 built-in presets exhaustively and matches inferTreeEcoCategory with and without hint', () => {
-    expect(presetIds).toHaveLength(69)
+  it('classifies all 72 built-in presets exhaustively and matches inferTreeEcoCategory with and without hint', () => {
+    expect(presetIds).toHaveLength(72)
     expect(ecologicalCategories).toEqual(['forest', 'terrestrial', 'aquatic', 'vine'])
     expect(assemblyEcoFilters).toEqual(['all', 'forest', 'terrestrial', 'aquatic', 'vine', 'rock'])
 
@@ -56,7 +56,7 @@ describe('Ecological Taxonomy & Classification (M2)', () => {
       forest: 18,
       terrestrial: 36,
       aquatic: 12,
-      vine: 3,
+      vine: 6,
     })
 
     // Forward-safe checks for underwater, vine & farm crop kinds
@@ -243,9 +243,12 @@ describe('Ecological Taxonomy & Classification (M2)', () => {
     }
 
     const treeRes = await executeMcpTool('tree_list_presets', {}, runWith(mockWindowWithHelpers))
-    expect(treeRes.builtIn).toHaveLength(69)
+    expect(treeRes.builtIn).toHaveLength(72)
     expect(treeRes.builtIn.find((x: { id: string }) => x.id === 'lotus-stemmed')?.ecoCategory).toBe('aquatic')
     expect(treeRes.builtIn.find((x: { id: string }) => x.id === 'vine-lush-ivy')?.ecoCategory).toBe('vine')
+    expect(treeRes.builtIn.find((x: { id: string }) => x.id === 'vine-architectural-ivy')?.ecoCategory).toBe('vine')
+    expect(treeRes.builtIn.find((x: { id: string }) => x.id === 'vine-gable-drape')?.ecoCategory).toBe('vine')
+    expect(treeRes.builtIn.find((x: { id: string }) => x.id === 'vine-wall-creeper')?.ecoCategory).toBe('vine')
     expect(treeRes.saved[0]).toMatchObject({ id: 'tree-1', name: '我的荷花', ecoCategory: 'aquatic' })
 
     const sceneRes = await executeMcpTool('scene_inspect', {}, runWith(mockWindowWithHelpers))

@@ -8,7 +8,7 @@ import { rockPresetSpec } from '../rock/spec'
 import { makeBarkMaterial } from './bark-material'
 import { buildSkeleton } from './skeleton'
 import { presetSpec, type VineHostPresetKind } from './spec'
-import { buildVineWallHost } from './vine-wall'
+import { buildTimberFacadeHost, buildVineWallHost } from './vine-wall'
 import { buildWood } from './wood'
 
 export interface HostSurfaceHit {
@@ -802,6 +802,12 @@ export function buildVinePreviewHost(
     const wall = buildVineWallHost({ seed })
     const index = buildHostMeshIndexFromObject(wall.group, new Matrix4(), { roleFilter: 'all' })
     return { group: wall.group, index, dispose: wall.dispose }
+  }
+
+  if (hostKind === 'timber-facade') {
+    const facade = buildTimberFacadeHost({ seed })
+    const index = buildHostMeshIndexFromObject(facade.group, new Matrix4(), { roleFilter: 'all' })
+    return { group: facade.group, index, dispose: facade.dispose }
   }
 
   if (hostKind === 'rock') {

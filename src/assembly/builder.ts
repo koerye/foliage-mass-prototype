@@ -21,7 +21,7 @@ import { optimizeAt } from '../tree/optimize'
 import type { BarkStyle, TreeForm, TreeSpec } from '../tree/spec'
 import { buildHostMeshIndexFromObject, type HostMeshIndex } from '../tree/vine-host'
 import { parseHostGlbArrayBuffer } from '../tree/vine-host-import'
-import { buildVineWallHost } from '../tree/vine-wall'
+import { buildTimberFacadeHost, buildVineWallHost } from '../tree/vine-wall'
 import { base64ToArrayBuffer, getGlbHostBinary, registerMemoryGlbHost } from './glb-host-store'
 import {
   parseGlbHostSpec, parsePolyCRockSpec, parseWallHostSpec,
@@ -334,7 +334,9 @@ export async function buildAssemblyItem(
     }
   } else if (item.kind === 'wall-host') {
     const wallSpec = parseWallHostSpec(item.payload)
-    const built = buildVineWallHost(wallSpec)
+    const built = wallSpec.style === 'timber-facade'
+      ? buildTimberFacadeHost(wallSpec)
+      : buildVineWallHost(wallSpec)
     wrapper.userData.isWallHost = true
     wrapper.userData.assemblyKind = 'wall-host'
     content = built.group

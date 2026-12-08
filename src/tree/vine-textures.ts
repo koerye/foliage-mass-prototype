@@ -6,14 +6,16 @@ import {
   Texture, TextureLoader,
 } from 'three'
 import vineFlowers2x2Url from './assets/vine-flowers-2x2.png'
+import vineIvySprig2x2Url from './assets/vine-ivy-sprig-2x2.png'
 import vineLeaves2x2Url from './assets/vine-leaves-2x2.png'
 
-export const vineTextureKeys = ['vine-leaves-2x2', 'vine-flowers-2x2'] as const
+export const vineTextureKeys = ['vine-leaves-2x2', 'vine-flowers-2x2', 'vine-ivy-sprig-2x2'] as const
 export type VineTextureKey = typeof vineTextureKeys[number]
 
 const VINE_TEXTURE_URLS: Record<VineTextureKey, { url: string; name: string; fallbackRgba: [number, number, number, number] }> = {
   'vine-leaves-2x2': { url: vineLeaves2x2Url, name: 'Vine_Leaves_2x2', fallbackRgba: [132, 206, 84, 255] },
   'vine-flowers-2x2': { url: vineFlowers2x2Url, name: 'Vine_Flowers_2x2', fallbackRgba: [248, 224, 236, 255] },
+  'vine-ivy-sprig-2x2': { url: vineIvySprig2x2Url, name: 'Vine_Ivy_Sprig_2x2', fallbackRgba: [118, 176, 76, 255] },
 }
 
 const cache = new Map<VineTextureKey, Texture>()

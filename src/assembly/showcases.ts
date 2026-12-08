@@ -617,6 +617,46 @@ export const curatedAssemblyAssets: CuratedAssetTemplate[] = [
       category: 'scene',
     }),
   },
+  {
+    id: 'curated-vine-architectural-ivy',
+    name: '常春藤 · 欧式山墙垂藤',
+    subtitle: '建筑常春藤 · 檐垂+攀墙双源 · 多叶枝簇与拱窗框饰',
+    category: 'vine',
+    ecoCategory: 'vine',
+    create: () => createTreeItem(presetSpec('vine-architectural-ivy', 5501), {
+      name: '常春藤 · 欧式山墙垂藤',
+      category: 'vine',
+    }),
+  },
+  {
+    id: 'curated-vine-gable-drape',
+    name: '常春藤 · 檐下垂瀑',
+    subtitle: '建筑常春藤 · 自山墙屋檐自然垂挂的错落常春藤垂帘',
+    category: 'vine',
+    ecoCategory: 'vine',
+    create: () => createTreeItem(presetSpec('vine-gable-drape', 5502), {
+      name: '常春藤 · 檐下垂瀑',
+      category: 'vine',
+    }),
+  },
+  {
+    id: 'curated-vine-timber-facade',
+    name: '欧式半木构山墙',
+    subtitle: '蒙德建筑宿主 · 奶油灰泥 · 弧形木撑 · 陶瓦屋檐与哥特拱窗',
+    category: 'scene',
+    ecoCategory: 'vine',
+    create: () => createWallHostItem(defaultWallHostSpec({
+      style: 'timber-facade',
+      name: '欧式半木构山墙',
+      width: 3.8,
+      height: 3.9,
+      thickness: 0.50,
+      seed: 5110,
+    }), {
+      name: '欧式半木构山墙',
+      category: 'scene',
+    }),
+  },
 ]
 
 // ============================================================================
@@ -1086,6 +1126,127 @@ export function buildVineWallCase(): AssemblySceneSpec {
   })
 }
 
+export function buildVineManorFacadeCase(): AssemblySceneSpec {
+  const facadeHost = defaultWallHostSpec({
+    style: 'timber-facade',
+    name: '欧式半木构山墙',
+    width: 3.8,
+    height: 3.9,
+    thickness: 0.50,
+    seed: 5110,
+  })
+  const drapeSpec = presetSpec('vine-gable-drape', 5511)
+  drapeSpec.name = '檐下垂瀑常春藤'
+  drapeSpec.vine = {
+    ...drapeSpec.vine!,
+    hostKind: 'none',
+  }
+  const creeperSpec = presetSpec('vine-wall-creeper', 5512)
+  creeperSpec.name = '墙脚攀爬常春藤'
+  creeperSpec.vine = {
+    ...creeperSpec.vine!,
+    hostKind: 'none',
+  }
+
+  return parseAssemblyScene({
+    version: 1,
+    name: '蒙德木构爬藤庄园',
+    description: '欧式半木构奶油灰泥山墙与哥特拱窗，搭配屋檐垂瀑常春藤、墙角攀墙爬藤与石基座暖阳花灌',
+    backdrop: 'ghibli',
+    lighting: 'ghibli',
+    wind: true,
+    cameraPreset: 'illustration',
+    ground: defaultGroundSpec({
+      style: 'diorama-meadow',
+      size: 5.2,
+      thickness: 0.22,
+      grassColor: '#4eb349',
+      grassHighlight: '#86d256',
+      grassShadow: '#2c6c3b',
+      pathLayout: 'none',
+      seed: 5510,
+      builtInTurf: false,
+    }),
+    rvt: defaultGrassRvtSpec({ mode: 'root-blend', strength: 0.88 }),
+    items: [
+      createWallHostItem(facadeHost, {
+        id: 'vine-manor-host',
+        name: '欧式半木构山墙',
+        category: 'scene',
+        position: [0, 0, 0],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+      }),
+      createTreeItem(drapeSpec, {
+        id: 'vine-manor-drape',
+        name: '檐下垂瀑常春藤',
+        category: 'vine',
+        hostItemId: 'vine-manor-host',
+        position: [0, 0, 0],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+      }),
+      createTreeItem(creeperSpec, {
+        id: 'vine-manor-creeper',
+        name: '墙脚攀爬常春藤',
+        category: 'vine',
+        hostItemId: 'vine-manor-host',
+        position: [0, 0, 0],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+      }),
+      createTreeItem(makeDioramaShrubSpec('ghibli-lime', 5521), {
+        id: 'vine-manor-shrub-l',
+        name: '左墙脚鲜绿灌丛',
+        category: 'shrub',
+        position: [-1.48, 0, 0.68],
+        rotation: [0, 0.4, 0],
+        scale: [0.64, 0.56, 0.64],
+      }),
+      createTreeItem(makeDioramaShrubSpec('ghibli-lime', 5522), {
+        id: 'vine-manor-shrub-cl',
+        name: '石基前低矮灌丛',
+        category: 'shrub',
+        position: [-0.58, 0, 0.64],
+        rotation: [0, -0.25, 0],
+        scale: [0.52, 0.44, 0.52],
+      }),
+      createTreeItem(makeDioramaShrubSpec('ghibli-lime', 5523), {
+        id: 'vine-manor-shrub-r',
+        name: '右墙脚鲜绿灌丛',
+        category: 'shrub',
+        position: [1.46, 0, 0.66],
+        rotation: [0, -0.45, 0],
+        scale: [0.66, 0.58, 0.66],
+      }),
+      createTreeItem(makeMeadowGrassSpec(5531, true), {
+        id: 'vine-manor-grass-l',
+        name: '庄园草丛左',
+        category: 'grass',
+        position: [-1.82, 0, 0.82],
+        rotation: [0, 0.35, 0],
+        scale: [0.88, 0.86, 0.88],
+      }),
+      createTreeItem(makeMeadowGrassSpec(5532, false), {
+        id: 'vine-manor-grass-r',
+        name: '庄园草丛右',
+        category: 'grass',
+        position: [1.80, 0, 0.80],
+        rotation: [0, -0.30, 0],
+        scale: [0.85, 0.84, 0.85],
+      }),
+      createTreeItem(makeMeadowFlowersSpec('low-yellow', 5541, 18, 0.82), {
+        id: 'vine-manor-flowers',
+        name: '墙前暖黄小花簇',
+        category: 'flower',
+        position: [0.38, 0, 0.74],
+        rotation: [0, 0.18, 0],
+        scale: [0.88, 0.88, 0.88],
+      }),
+    ],
+  })
+}
+
 export const builtInAssemblyCases: BuiltInAssemblyCase[] = [
   {
     id: 'birch-meadow',
@@ -1130,6 +1291,14 @@ export const builtInAssemblyCases: BuiltInAssemblyCase[] = [
     thumbnail: './showcases/scene-vine-wall.jpg',
     ecoCategories: ['vine'],
     build: buildVineWallCase,
+  },
+  {
+    id: 'vine-manor-facade',
+    name: '蒙德木构爬藤庄园',
+    subtitle: '藤蔓生态 · 欧式半木构山墙 · 檐下垂瀑常春藤 · 拱窗框饰与攀墙爬藤',
+    tag: '9 资产 · 建筑常春藤',
+    ecoCategories: ['vine'],
+    build: buildVineManorFacadeCase,
   },
 ]
 
