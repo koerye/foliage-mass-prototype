@@ -4,6 +4,7 @@
 // and baked crevice AO + crest wear vertex colors.
 import { BufferGeometry, Color, Float32BufferAttribute, MathUtils, Vector3 } from 'three'
 import { rng, seedFor } from '../shape'
+import type { WoodGrowthSpan } from './growth'
 import { radiusAt, type Branch } from './skeleton'
 import type { TrunkSpec } from './spec'
 import {
@@ -97,6 +98,7 @@ export function buildWood(branches: Branch[], trunk: TrunkSpec, seed: number, op
   const uv: number[] | undefined = useSculpt ? [] : undefined
   const metric: number[] | undefined = useSculpt ? [] : undefined
   const seamPairs: [number, number][] = []
+  const woodSpans: WoodGrowthSpan[] = []
   const collarBlends: { vertIdx: number; weight: number; parentVertA: number; parentVertB: number; alpha: number }[] = []
   const byId = new Map(branches.map(b => [b.id, b]))
   const customBark = trunk.barkColor && trunk.barkColor.toLowerCase() !== '#5b4636'
@@ -646,10 +648,28 @@ export function buildWood(branches: Branch[], trunk: TrunkSpec, seed: number, op
       const nextJ = useSculpt ? j + 1 : (j + 1) % segs
       index.push(tip, last + j, last + nextJ)
     }
+    const spanEnd = position.length / 3
+    const emittedPts: [number, number, number][] = []
+    const emittedTs: number[] = []
+    for (let ri = firstKeepIdx; ri < totalRings; ri++) {
+      emittedPts.push([pts[ri].x, pts[ri].y, pts[ri].z])
+      emittedTs.push(MathUtils.clamp(ringT[ri], 0, 1))
+    }
+    woodSpans.push({
+      kind: 'branch',
+      branchId: b.id,
+      startVert: start,
+      endVert: spanEnd,
+      pts: emittedPts,
+      ts: emittedTs,
+      cols,
+      rings: emittedRings,
+    })
   }
 
   // Layer 4: Style-gated short detached hero strands (0 for stylized, 1-3 for weathered driftwood!)
   if (useSculpt && sculpt && uv && metric && savedTrunkData && lod.activeStrands > 0) {
+    const strandStart = position.length / 3
     appendHeroStrands({
       trunkBranch: savedTrunkData.branch,
       trunkPts: savedTrunkData.pts,
@@ -679,6 +699,15 @@ export function buildWood(branches: Branch[], trunk: TrunkSpec, seed: number, op
       index,
       seamPairs,
     })
+    const strandEnd = position.length / 3
+    if (strandEnd > strandStart) {
+      woodSpans.push({
+        kind: 'strand',
+        branchId: savedTrunkData.branch.id,
+        startVert: strandStart,
+        endVert: strandEnd,
+      })
+    }
   }
 
   // Optional separate crawling ground roots (controlled independently via trunk.surfaceRoots)
@@ -762,6 +791,16 @@ export function buildWood(branches: Branch[], trunk: TrunkSpec, seed: number, op
         const nextJ = useSculpt ? j + 1 : (j + 1) % rootSegs
         index.push(tip, last + j, last + nextJ)
       }
+      woodSpans.push({
+        kind: 'root',
+        startVert: start,
+        endVert: position.length / 3,
+        pts: pts.map(p => [p.x, p.y, p.z] as [number, number, number]),
+        ts: pts.map((_, ri) => ri / (rootRings - 1)),
+        cols: rootCols,
+        rings: rootRings,
+        index: k,
+      })
     }
   }
 
@@ -771,6 +810,7 @@ export function buildWood(branches: Branch[], trunk: TrunkSpec, seed: number, op
   if (metric) geometry.setAttribute('barkMetric', new Float32BufferAttribute(metric, 1))
   geometry.setAttribute('color', new Float32BufferAttribute(color, 3))
   geometry.setIndex(index)
+  geometry.userData.woodGrowthSpans = woodSpans
   geometry.computeVertexNormals()
 
   const nAttr = geometry.getAttribute('normal') as Float32BufferAttribute

@@ -36,6 +36,10 @@ export interface BuiltAssemblyInstance {
   lod0Group: Group
   /** Present on `kind === 'tree'` instances built with `distantLod: true`. */
   lod?: LOD
+  /** Underlying `TreeAsset` reference on `kind === 'tree'` items (used by Growth Rig for exact skeleton binding). */
+  treeAsset?: TreeAsset
+  /** Resolved `TreeSpec` on `kind === 'tree'` items. */
+  resolvedTreeSpec?: TreeSpec
   /** Per-level triangle counts `[LOD0, LOD1, LOD2]` when `lod` is active. */
   lodTriangles?: readonly number[]
   /** Returns triangle count of the currently active LOD level (or full LOD0 triangles when LOD is off). */
@@ -233,6 +237,7 @@ export async function buildAssemblyItem(
   let lodTriangles: number[] | undefined
   let disposeInner: () => void
   let treeAssetRef: TreeAsset | undefined
+  let resolvedTreeSpecRef: TreeSpec | undefined
   let clayBounds: Box3 | undefined
 
   if (item.kind === 'rock') {
@@ -407,6 +412,7 @@ export async function buildAssemblyItem(
       customMap,
     }
     const resolvedSpec = resolveAssemblyTreeSpec(treeSpec, appearance)
+    resolvedTreeSpecRef = resolvedSpec
     const resolvedHostIndex = resolvedSpec.kind === 'vine'
       ? (options?.hostIndex ?? (options?.hostObject ? buildHostMeshIndexFromObject(options.hostObject, options.hostTargetMatrix) : undefined))
       : undefined
@@ -496,6 +502,8 @@ export async function buildAssemblyItem(
     content,
     lod0Group,
     lod,
+    treeAsset: treeAssetRef,
+    resolvedTreeSpec: resolvedTreeSpecRef,
     lodTriangles,
     bounds: localBounds,
     activeTriangles() {

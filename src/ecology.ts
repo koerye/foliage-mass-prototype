@@ -130,6 +130,17 @@ const presetEcoCategoryMap: Record<PresetId, EcologicalCategory> = {
   'vine-lush-ivy': 'vine',
   'vine-mixed-creeper': 'vine',
   'vine-sparse-tendril': 'vine',
+
+  // Farm Crops (9): 6-stage lifecycle farm crops
+  'crop-tomato': 'terrestrial',
+  'crop-strawberry': 'terrestrial',
+  'crop-sunflower': 'terrestrial',
+  'crop-chili': 'terrestrial',
+  'crop-corn': 'terrestrial',
+  'crop-carrot': 'terrestrial',
+  'crop-cabbage': 'terrestrial',
+  'crop-pumpkin': 'terrestrial',
+  'crop-eggplant': 'terrestrial',
 }
 
 export function classifyPresetId(id: PresetId): EcologicalCategory {
@@ -145,6 +156,7 @@ export function classifyPresetId(id: PresetId): EcologicalCategory {
     raw.startsWith('fern') ||
     raw.startsWith('flowerbed-') ||
     raw.startsWith('botanical-') ||
+    raw.startsWith('crop-') ||
     raw === 'conifer-shrub'
   ) {
     return 'terrestrial'
@@ -155,7 +167,7 @@ export function classifyPresetId(id: PresetId): EcologicalCategory {
 export function inferTreeKindEcoCategory(kind: TreeKind | string): EcologicalCategory {
   if (kind === 'lotus' || kind === 'underwater') return 'aquatic'
   if (kind === 'vine') return 'vine'
-  if (kind === 'grass' || kind === 'fern' || kind === 'flowerbed' || kind === 'botanical') return 'terrestrial'
+  if (kind === 'grass' || kind === 'fern' || kind === 'flowerbed' || kind === 'botanical' || kind === 'crop') return 'terrestrial'
   return 'forest'
 }
 
@@ -166,7 +178,7 @@ export function inferTreeEcoCategory(spec: TreeSpec, presetIdHint?: string): Eco
   const rawKind = (spec?.kind ?? 'broadleaf') as string
   if (rawKind === 'underwater' || rawKind === 'lotus') return 'aquatic'
   if (rawKind === 'vine') return 'vine'
-  if (rawKind === 'grass' || rawKind === 'fern' || rawKind === 'flowerbed' || rawKind === 'botanical') {
+  if (rawKind === 'grass' || rawKind === 'fern' || rawKind === 'flowerbed' || rawKind === 'botanical' || rawKind === 'crop') {
     return 'terrestrial'
   }
   const trunkHeight = typeof spec?.trunk?.height === 'number' && Number.isFinite(spec.trunk.height)

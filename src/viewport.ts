@@ -80,7 +80,7 @@ export class Viewer {
   private frameId = 0
   private frameHeight = 7.2
   private frameWidth = 0
-  private shownHeight = 6
+  shownHeight = 6
   private fixedView: Camera = 'angle'
   private view: View = 'final'
   private frames = 0

@@ -18,9 +18,17 @@ import { mountActivityLogDrawer } from '../studio/activity-log-ui'
 import { blobToBase64, mountDesktopToolbarBadge, tryDesktopSaveBlob } from '../studio/desktop-bridge'
 import { createDefaultOverrideStore } from '../studio/default-overrides'
 import { bindGlbExportPopover } from '../studio/glb-export-ui'
+import {
+  defaultSceneGrowthConfig, mountGrowthTimeline, SCENE_STAGGER_META, sceneStaggerModes,
+  type GrowthTimelineController, type SceneGrowthConfig, type SceneStaggerMode,
+} from '../studio/growth-ui'
 import { createPresetStore, type SavedPreset } from '../studio/preset-store'
 import { parseSavedTextureMap, type SavedTextureMap } from '../studio/texture-serialize'
 import { createTextureRegistry } from '../studio/texture-slots'
+import {
+  defaultGrowthSpec, growthPresetIds, parseGrowthSpec,
+  type GrowthAnimSpec, type GrowthPresetId,
+} from '../tree/growth'
 import { defaultVine, parseTreeSpec, presetIds, presets, presetSpec, type PresetId, type TreeSpec, type VinePathSpec, type XYZ } from '../tree/spec'
 import { buildHostMeshIndexFromObject } from '../tree/vine-host'
 import { parseHostGlbArrayBuffer } from '../tree/vine-host-import'
@@ -36,6 +44,7 @@ import {
   exportGlbHostBase64, importGlbHostBase64, MAX_GLB_HOST_BYTES, putGlbHostBinary,
 } from './glb-host-store'
 import { buildAssemblyGround, type BuiltGround } from './ground'
+import { SceneGrowthRig } from './growth'
 import {
   defaultGrassBrushOptions, GRASS_SPECIES_LIST, PaintedGrassLayer, syncGrassRvtUniforms,
   type GrassBrushOptions,
@@ -201,6 +210,7 @@ byId('app').innerHTML = `
         <button type="button" id="as-brush-toggle" class="as-head-toggle" aria-pressed="false" title="UE 风格植被刷草笔刷（开启时锁定所有模型防止误移 · 快捷键 B）">🌿 刷草笔刷 B</button>
         <button type="button" id="as-terrain-toggle" class="as-head-toggle" aria-pressed="false" title="UE 风格地形材质笔刷（绘制草地/沙土/苔藓/碎岩并实时驱动 RVT 草色 · 快捷键 T）">🎨 地形笔刷 T</button>
         <button type="button" id="as-ref-toggle" class="as-head-toggle" aria-pressed="false" title="打开参考图对比工具（支持上传/拖放/粘贴，浮窗/卷帘/叠图/并排）">🖼 参考图对比</button>
+        <button type="button" id="as-growth-btn" class="as-head-toggle ga-toggle-btn" aria-pressed="false" title="开启场景群落植物生长动画（支持波纹扩散 / 生态分层 / 随机错峰、刷草联动与动画 GLB 导出）">🌱 群落生长</button>
         <button type="button" id="as-wind-btn" class="as-head-toggle" aria-pressed="true" title="开关微风动画（树木、灌木、花朵与刷草同步摇曳）">🍃 微风</button>
         <button type="button" id="as-distant-lod-btn" class="as-head-toggle" aria-pressed="false" title="开启远景自动 LOD（0m原精 / 18m标准 / 36m轻量，共享材质；导出 GLB 始终为完整 LOD0）">⚡ 远景 LOD</button>
         <select id="as-backdrop" title="展示台背景与光照氛围" style="font-size:12px;padding:4px 8px;border-radius:8px;border:1px solid rgba(40,56,44,.16);background:rgba(255,255,255,.82)">
@@ -1445,8 +1455,32 @@ function applyGrassBrushStamp(x: number, z: number, shiftKey: boolean, force: bo
   }
 }
 
+let sceneGrowthRig: SceneGrowthRig | undefined
+let sceneGrowthUi: GrowthTimelineController | undefined
+let sceneGrowthShadowTick = 0
+let resumeSceneGrowthAfterExport: (() => void) | undefined
+
+function ensureSceneGrowthRig(): SceneGrowthRig {
+  if (!sceneGrowthRig) {
+    sceneGrowthRig = new SceneGrowthRig(sceneSpec.items, instances, paintedGrass)
+  }
+  return sceneGrowthRig
+}
+
+function invalidateSceneGrowthRig() {
+  if (sceneGrowthRig) {
+    sceneGrowthRig.reset()
+    sceneGrowthRig = undefined
+  }
+  if (sceneGrowthUi?.isOpen()) {
+    const rig = ensureSceneGrowthRig()
+    rig.apply(sceneGrowthUi.getProgress(), sceneGrowthUi.getSpec(), sceneGrowthUi.getSceneConfig())
+  }
+}
+
 function syncPaintedGrassFromSpec() {
   paintedGrass.sync(sceneSpec.grassPaint)
+  invalidateSceneGrowthRig()
   updateBrushUi()
 }
 
@@ -1705,6 +1739,10 @@ function selectItem(id: string | undefined) {
 }
 
 function clearAllInstances() {
+  if (sceneGrowthRig) {
+    sceneGrowthRig.reset()
+    sceneGrowthRig = undefined
+  }
   viewport?.attachSelection(undefined, undefined)
   for (const inst of instances.values()) {
     viewport?.itemsRoot.remove(inst.wrapper)
@@ -1751,6 +1789,7 @@ async function mountSingleItem(item: AssemblyItem, expectedBuildSeq?: number): P
     viewport.attachSelection(item.id, inst.wrapper, Boolean(item.locked))
   }
   if (inst.lod) viewport.updateLods()
+  if (expectedBuildSeq === undefined) invalidateSceneGrowthRig()
   return inst
 }
 
@@ -1806,6 +1845,7 @@ async function rebuildAllItems(reframe = false) {
     if (token !== buildSeq) return
     if (progressShown) showSceneProgress(total, total)
     viewport.updateLods()
+    invalidateSceneGrowthRig()
     viewport.refreshShadows()
     if (reframe) setAssemblyCamera(sceneSpec.cameraPreset ?? 'iso')
     selectItem(selectedId && instances.has(selectedId) ? selectedId : undefined)
@@ -2088,6 +2128,7 @@ async function deleteItem(id: string) {
     viewport?.itemsRoot.remove(inst.wrapper)
     inst.dispose()
     instances.delete(id)
+    invalidateSceneGrowthRig()
   }
   viewport?.refreshShadows()
   if (selectedId === id) selectItem(undefined)
@@ -2218,7 +2259,7 @@ function savedPresetToEntry(p: SavedPreset, group: string): PaletteEntry {
     group,
     name: p.name,
     subtitle: `${p.kindLabel} · ${fmt.format(p.triangles)} 面${hasTex ? ' · 含自定义贴图' : ''}`,
-    icon: p.scope === 'ai' ? '✦' : (treeSpec?.kind === 'bamboo' ? '🎋' : treeSpec?.kind === 'lotus' ? '🪷' : treeSpec?.kind === 'underwater' ? '🪸' : treeSpec?.kind === 'vine' ? '🪴' : treeSpec?.kind === 'botanical' ? '🌱' : '🌳'),
+    icon: p.scope === 'ai' ? '✦' : (treeSpec?.kind === 'bamboo' ? '🎋' : treeSpec?.kind === 'lotus' ? '🪷' : treeSpec?.kind === 'underwater' ? '🪸' : treeSpec?.kind === 'vine' ? '🪴' : treeSpec?.kind === 'crop' ? '🌾' : treeSpec?.kind === 'botanical' ? '🌱' : '🌳'),
     ecoCategory,
     thumb: p.thumbnail || undefined,
     create: () => p.scope === 'ai'
@@ -2232,7 +2273,7 @@ function savedPresetToEntry(p: SavedPreset, group: string): PaletteEntry {
 }
 
 function isLowPlantKind(kind: SavedPreset['kind'], payload?: TreeSpec): boolean {
-  if (kind === 'grass' || kind === 'fern' || kind === 'flowerbed' || kind === 'lotus' || kind === 'botanical' || kind === 'underwater' || kind === 'vine') return true
+  if (kind === 'grass' || kind === 'fern' || kind === 'flowerbed' || kind === 'lotus' || kind === 'botanical' || kind === 'underwater' || kind === 'vine' || kind === 'crop') return true
   if (kind === 'broadleaf' && payload && payload.trunk.height < 2.1 && payload.trunk.radius < 0.09) return true
   return false
 }
@@ -2434,6 +2475,25 @@ function buildPaletteEntries(tab: PaletteTab): PaletteEntry[] {
         }),
       })
     }
+    const cropIds = presetIds.filter(id => presets[id].kind === 'crop')
+    for (const id of cropIds) {
+      const over = treeDefaults.get(id)
+      const base = over?.spec ?? presetSpec(id)
+      const cat = inferCategoryFromTree(base)
+      entries.push({
+        key: `plant:${id}`,
+        group: '🌾 农场作物 · 六阶段生命周期（5 套）',
+        name: over ? `${presets[id].name} · 已改` : presets[id].name,
+        subtitle: '农场作物 · 发芽→成苗→开花→结果→枯萎',
+        icon: '🌾',
+        ecoCategory: classifyPresetId(id),
+        create: () => createTreeItem(over?.spec ?? presetSpec(id), {
+          name: presets[id].name,
+          category: cat,
+          customTextures: over?.textures,
+        }),
+      })
+    }
     const vineIds = presetIds.filter(id => presets[id].kind === 'vine')
     for (const id of vineIds) {
       const over = treeDefaults.get(id)
@@ -2560,14 +2620,16 @@ function buildAllPaletteEntries(): PaletteEntry[] {
           ? '🪸 水底植物（海带 / 珊瑚 / 海绵）'
           : base.kind === 'vine'
             ? '🪴 攀爬藤蔓（3 套）'
-            : base.kind === 'botanical'
-              ? '🌱 风格化高精植物库'
-              : isTree
-                ? '🌳 内置树木预设'
-                : '🌿 内置灌木 / 草丛 / 花丛',
+            : base.kind === 'crop'
+              ? '🌾 农场阶段作物（5 套）'
+              : base.kind === 'botanical'
+                ? '🌱 风格化高精植物库'
+                : isTree
+                  ? '🌳 内置树木预设'
+                  : '🌿 内置灌木 / 草丛 / 花丛',
       name: over ? `${presets[id].name} · 已改` : presets[id].name,
-      subtitle: base.kind === 'lotus' ? '水植物 · 荷花水生' : base.kind === 'underwater' ? '水植物 · 水底生态' : base.kind === 'vine' ? '藤蔓 · 攀爬缠绕' : categoryLabels[cat],
-      icon: base.kind === 'bamboo' ? '🎋' : base.kind === 'lotus' ? '🪷' : base.kind === 'underwater' ? '🪸' : base.kind === 'vine' ? '🪴' : categoryIcons[cat],
+      subtitle: base.kind === 'lotus' ? '水植物 · 荷花水生' : base.kind === 'underwater' ? '水植物 · 水底生态' : base.kind === 'vine' ? '藤蔓 · 攀爬缠绕' : base.kind === 'crop' ? '农场作物 · 六阶段生长' : categoryLabels[cat],
+      icon: base.kind === 'bamboo' ? '🎋' : base.kind === 'lotus' ? '🪷' : base.kind === 'underwater' ? '🪸' : base.kind === 'vine' ? '🪴' : base.kind === 'crop' ? '🌾' : categoryIcons[cat],
       ecoCategory: classifyPresetId(id),
       create: () => createTreeItem(over?.spec ?? presetSpec(id), {
         name: presets[id].name,
@@ -3020,6 +3082,41 @@ byId('as-wind-btn').onclick = () => {
   windBtn.textContent = sceneSpec.wind ? '🍃 微风 开' : '🍃 微风 关'
   viewport?.setWind(sceneSpec.wind)
   message(sceneSpec.wind ? '🍃 微风已开启：树冠、灌木与草地随风摇曳' : '🍃 微风已关闭')
+}
+
+// ---- Community Staggered Plant Growth Timeline Dock -----------------------
+const asStageEl = document.querySelector<HTMLElement>('.as-stage')
+const asGrowthToggleBtn = document.getElementById('as-growth-btn') as HTMLButtonElement | null
+if (asStageEl) {
+  sceneGrowthUi = mountGrowthTimeline(asStageEl, asGrowthToggleBtn, {
+    onProgress: (p, gSpec, sceneCfg, playing) => {
+      const rig = ensureSceneGrowthRig()
+      rig.apply(p, gSpec, sceneCfg)
+      sceneGrowthShadowTick++
+      if (!playing || p <= 0.005 || p >= 0.995 || sceneGrowthShadowTick % 4 === 0) {
+        viewport?.refreshShadows()
+      }
+    },
+    onOpenChange: opened => {
+      if (opened) {
+        // Ensure brush cursor doesn't clash while previewing community growth
+        if (activeBrushTool !== 'none') setActiveBrushTool('none')
+        invalidateSceneGrowthRig()
+      }
+    },
+    onRequestExportGlb: () => {
+      const pop = document.getElementById('glb-export-popover')
+      if (pop?.hidden) byId<HTMLButtonElement>('glb').click()
+      const cb = document.getElementById('glb-opt-growth') as HTMLInputElement | null
+      if (cb && !cb.checked && !cb.disabled) {
+        cb.checked = true
+        cb.dispatchEvent(new Event('change'))
+      }
+    },
+  }, { sceneMode: true })
+  viewport?.addRenderListener(now => {
+    sceneGrowthUi?.tick(now)
+  })
 }
 
 byId('as-distant-lod-btn').onclick = () => {
@@ -3986,7 +4083,7 @@ byId('as-act-save-preset').onclick = async () => {
   const inst = instances.get(item.id)
   const kindLabelMap: Record<TreeSpec['kind'], string> = {
     broadleaf: '阔叶树', conifer: '针叶树', palm: '棕榈树', bamboo: '竹子',
-    lotus: '荷花', grass: '草丛', fern: '蕨类', flowerbed: '花丛', botanical: '风格化植物', underwater: '水底植物', vine: '攀爬藤蔓',
+    lotus: '荷花', grass: '草丛', fern: '蕨类', flowerbed: '花丛', botanical: '风格化植物', underwater: '水底植物', vine: '攀爬藤蔓', crop: '农场作物',
   }
   try {
     const thumb = viewport ? viewport.snapshotDataUrl('image/jpeg', 320, 220) : ''
@@ -4333,8 +4430,35 @@ bindGlbExportPopover({
   getRoot: () => (sceneSpec.items.length > 0 || (sceneSpec.grassPaint?.length ?? 0) > 0 || sceneSpec.ground.style !== 'none')
     ? viewport?.getLod0ExportRoot()
     : undefined,
+  onBeforeExport: () => {
+    if (!resumeSceneGrowthAfterExport) {
+      resumeSceneGrowthAfterExport = sceneGrowthUi?.suspendForExport()
+    }
+  },
+  onAfterExport: () => {
+    if (resumeSceneGrowthAfterExport) {
+      const fn = resumeSceneGrowthAfterExport
+      resumeSceneGrowthAfterExport = undefined
+      fn()
+    }
+  },
+  getGrowthExport: () => {
+    if (!sceneGrowthUi) return undefined
+    const gSpec = sceneGrowthUi.getSpec()
+    const sCfg = sceneGrowthUi.getSceneConfig()
+    const stMeta = SCENE_STAGGER_META[sCfg.staggerMode]
+    return {
+      spec: gSpec,
+      active: sceneGrowthUi.isOpen(),
+      label: `${stMeta.icon} ${stMeta.label} · ${gSpec.duration.toFixed(1)}s`,
+      bakeProvider: (root, keyframes, bakeSpec) => {
+        const rig = new SceneGrowthRig(sceneSpec.items, instances, paintedGrass)
+        return rig.createExportBakeProvider(sCfg)(root, keyframes, bakeSpec)
+      },
+    }
+  },
   exportBlob: opts => exportGlb(viewport!.getLod0ExportRoot(), opts),
-  getFilename: opts => `${safeFileSlug()}${opts.mode === 'merged' ? '-merged' : ''}.glb`,
+  getFilename: opts => `${safeFileSlug()}${opts.mode === 'merged' ? '-merged' : ''}${opts.exportGrowthAnimation ? '-growth' : ''}.glb`,
   getLightingPreset: () => sceneSpec.lighting,
   saveBlob: downloadBlob,
   message,
@@ -4661,14 +4785,139 @@ Object.assign(window, {
       byId('as-clear-btn').click()
       await new Promise(r => setTimeout(r, 80))
     },
-    exportGlbBase64: async (opts?: Parameters<typeof exportGlb>[1]) => {
+    exportGlbBase64: async (opts?: Parameters<typeof exportGlb>[1] & { sceneGrowthConfig?: Partial<SceneGrowthConfig> }) => {
       if (!viewport) throw new Error('场景视口尚未初始化')
-      const blob = await exportGlb(viewport.getLod0ExportRoot(), opts)
-      const base64 = await blobToBase64(blob)
+      const resume = sceneGrowthUi?.suspendForExport()
+      try {
+        const baseSCfg = sceneGrowthUi?.getSceneConfig() ?? defaultSceneGrowthConfig()
+        const sCfg: SceneGrowthConfig = opts?.sceneGrowthConfig
+          ? {
+              staggerMode: opts.sceneGrowthConfig.staggerMode && opts.sceneGrowthConfig.staggerMode in SCENE_STAGGER_META
+                ? opts.sceneGrowthConfig.staggerMode
+                : baseSCfg.staggerMode,
+              staggerSpread: typeof opts.sceneGrowthConfig.staggerSpread === 'number' && Number.isFinite(opts.sceneGrowthConfig.staggerSpread)
+                ? Math.max(0, Math.min(0.72, opts.sceneGrowthConfig.staggerSpread))
+                : baseSCfg.staggerSpread,
+              includeGrass: typeof opts.sceneGrowthConfig.includeGrass === 'boolean'
+                ? opts.sceneGrowthConfig.includeGrass
+                : baseSCfg.includeGrass,
+            }
+          : baseSCfg
+        const mergedOpts = opts?.exportGrowthAnimation && !opts.growthBakeProvider
+          ? {
+              ...opts,
+              growthSpec: opts.growthSpec ? parseGrowthSpec(opts.growthSpec) : sceneGrowthUi?.getSpec(),
+              growthBakeProvider: (root: Object3D, keyframes: number, bakeSpec: GrowthAnimSpec) => {
+                const rig = new SceneGrowthRig(sceneSpec.items, instances, paintedGrass)
+                return rig.createExportBakeProvider(sCfg)(root, keyframes, bakeSpec)
+              },
+            }
+          : opts
+        const blob = await exportGlb(viewport.getLod0ExportRoot(), mergedOpts)
+        const base64 = await blobToBase64(blob)
+        return {
+          base64,
+          bytes: blob.size,
+          filename: `${safeFileSlug()}${opts?.mode === 'merged' ? '-merged' : ''}${opts?.exportGrowthAnimation ? '-growth' : ''}.glb`,
+        }
+      } finally {
+        resume?.()
+      }
+    },
+    openGrowth: (autoPlay = true) => { sceneGrowthUi?.open(autoPlay) },
+    closeGrowth: () => { sceneGrowthUi?.close() },
+    setGrowthProgress: (p: number) => {
+      if (sceneGrowthUi && !sceneGrowthUi.isOpen()) sceneGrowthUi.open(false)
+      sceneGrowthUi?.pause()
+      sceneGrowthUi?.setProgress(p)
+    },
+    setGrowthPreset: (preset: GrowthPresetId, autoReplay = false) => {
+      if (sceneGrowthUi && !sceneGrowthUi.isOpen()) sceneGrowthUi.open(false)
+      sceneGrowthUi?.setPreset(preset, autoReplay)
+    },
+    setGrowthStagger: (mode: SceneStaggerMode) => {
+      if (sceneGrowthUi && !sceneGrowthUi.isOpen()) sceneGrowthUi.open(false)
+      sceneGrowthUi?.setSceneStaggerMode(mode)
+    },
+    getGrowthState: () => ({
+      open: sceneGrowthUi?.isOpen() ?? false,
+      playing: sceneGrowthUi?.isPlaying() ?? false,
+      progress: sceneGrowthUi?.getProgress() ?? 1,
+      spec: sceneGrowthUi?.getSpec(),
+      sceneConfig: sceneGrowthUi?.getSceneConfig(),
+      playback: sceneGrowthUi?.getPlaybackOptions(),
+      plantCount: sceneGrowthRig?.plantCount ?? 0,
+    }),
+    growthControl: (cmd?: {
+      action?: 'inspect' | 'open' | 'close' | 'play' | 'pause' | 'replay' | 'seek' | 'configure' | 'probe'
+      progress?: number
+      preset?: GrowthPresetId
+      params?: Partial<GrowthAnimSpec>
+      staggerMode?: SceneStaggerMode
+      staggerSpread?: number
+      includeGrass?: boolean
+      loop?: boolean
+      pingPong?: boolean
+      speed?: number
+      autoPlay?: boolean
+      probeSamples?: number
+    }) => {
+      const c = cmd ?? {}
+      const act = c.action ?? 'inspect'
+      if (sceneGrowthUi) {
+        if (c.preset) {
+          sceneGrowthUi.setPreset(c.preset, false)
+        }
+        if (c.params && typeof c.params === 'object') {
+          sceneGrowthUi.setSpecPatch(c.params)
+        }
+        if (c.staggerMode !== undefined || c.staggerSpread !== undefined || c.includeGrass !== undefined) {
+          sceneGrowthUi.setSceneConfigPatch({
+            staggerMode: c.staggerMode,
+            staggerSpread: c.staggerSpread,
+            includeGrass: c.includeGrass,
+          })
+        }
+        if (c.loop !== undefined || c.pingPong !== undefined || c.speed !== undefined) {
+          sceneGrowthUi.setPlaybackOptions({ loop: c.loop, pingPong: c.pingPong, speed: c.speed })
+        }
+        if (act === 'open') {
+          sceneGrowthUi.open(c.autoPlay ?? (typeof c.progress !== 'number'))
+        } else if (act === 'close') {
+          sceneGrowthUi.close()
+        } else if (act === 'replay') {
+          sceneGrowthUi.replay()
+        } else if (act === 'play') {
+          sceneGrowthUi.play(false)
+        } else if (act === 'pause') {
+          sceneGrowthUi.pause()
+        } else if (act === 'seek') {
+          if (!sceneGrowthUi.isOpen()) sceneGrowthUi.open(false)
+          sceneGrowthUi.pause()
+          sceneGrowthUi.setProgress(typeof c.progress === 'number' ? c.progress : sceneGrowthUi.getProgress())
+        }
+        if (typeof c.progress === 'number' && act !== 'seek' && act !== 'close') {
+          if (!sceneGrowthUi.isOpen()) sceneGrowthUi.open(false)
+          if (act !== 'play' && act !== 'replay') sceneGrowthUi.pause()
+          sceneGrowthUi.setProgress(c.progress)
+        }
+      }
+      const rig = ensureSceneGrowthRig()
+      const activeSpec = sceneGrowthUi?.getSpec() ?? defaultGrowthSpec()
+      const activeSceneCfg = sceneGrowthUi?.getSceneConfig() ?? defaultSceneGrowthConfig()
+      const wantProbe = act === 'probe' || typeof c.probeSamples === 'number'
+      const probe = wantProbe ? rig.probe(activeSpec, activeSceneCfg, c.probeSamples ?? 9) : undefined
       return {
-        base64,
-        bytes: blob.size,
-        filename: `${safeFileSlug()}${opts?.mode === 'merged' ? '-merged' : ''}.glb`,
+        open: sceneGrowthUi?.isOpen() ?? false,
+        playing: sceneGrowthUi?.isPlaying() ?? false,
+        progress: sceneGrowthUi?.getProgress() ?? 1,
+        spec: activeSpec,
+        sceneConfig: activeSceneCfg,
+        playback: sceneGrowthUi?.getPlaybackOptions() ?? { loop: true, pingPong: false, speed: 1 },
+        plantCount: rig.plantCount,
+        presets: [...growthPresetIds],
+        staggerModes: [...sceneStaggerModes],
+        ...(probe ? { probe } : {}),
       }
     },
     setItemTransform(id: string, patch: Partial<Pick<AssemblyItem, 'position' | 'rotation' | 'scale'>>) {

@@ -7,9 +7,12 @@
 import type { Object3D } from 'three'
 import { zipSync } from 'three/addons/libs/fflate.module.js'
 import {
-  exportFbxBundle, exportSplitGltfBundle, extractStandaloneBarkBakePngsAsync, inspectGlbExport,
+  exportFbxBundle, exportSplitGltfBundle, exportStagePackZipBundle, extractStandaloneBarkBakePngsAsync, inspectGlbExport,
   type BakeResolution, type ExportFileFormat, type ExportGlbOptions,
 } from '../export-glb'
+import {
+  FARM_STAGES, GROWTH_PRESETS, listCropHarvestFruits, type GrowthAnimSpec, type StageExportMode,
+} from '../tree/growth'
 import type { NormalMapConvention } from '../tree/wood-weld'
 import type { LightingPreset } from '../viewport'
 import { activityLog } from './activity-log'
@@ -33,8 +36,17 @@ export interface GlbExportHost {
   saveBlob(blob: Blob, filename: string): void
   message(text: unknown, error?: boolean): void
   emptyMessage?: string
-  /** Optional hook run right before inspecting / exporting (e.g. flushing lazy vertex colors). */
+  /** Optional hook run right before inspecting / exporting (e.g. flushing lazy vertex colors or resetting growth preview to rest pose). */
   onBeforeExport?: () => void
+  /** Optional hook run after export completes (e.g. restoring scrubbed growth preview frame). */
+  onAfterExport?: () => void
+  /** Optional Plant Growth Animation export hook (enabled in Tree Studio & Scene Assembly). */
+  getGrowthExport?: () => {
+    spec: GrowthAnimSpec
+    active?: boolean
+    label?: string
+    bakeProvider?: ExportGlbOptions['growthBakeProvider']
+  } | undefined
 }
 
 const fmt = new Intl.NumberFormat('zh-CN')
@@ -128,6 +140,52 @@ export function bindGlbExportPopover(host: GlbExportHost) {
           <span>写入 Unity / UE 可直接读取的标准 UV1 通道（X = 高度摇曳权重，Y = 叶缘 / 枝梢颤动权重）</span>
         </div>
       </label>
+      ${host.getGrowthExport ? `
+      <div class="glb-opt-row is-sep" id="glb-opt-growth-row">
+        <input type="checkbox" id="glb-opt-growth" checked>
+        <div>
+          <label for="glb-opt-growth"><b>8. 导出植物生长动画 / 农场阶段模型</b></label>
+          <span id="glb-opt-growth-desc">自动绑定 Root 根骨骼蒙皮 + 形态键与动画轨道（GLB / glTF / FBX 全格式支持），Unreal / Unity / Blender 导入即播</span>
+          <div class="glb-bake-sub" style="flex-wrap:wrap;gap:6px">
+            <select id="glb-opt-stage-mode" title="选择连续生长动画、农场六阶段多动画栈、自由区间跃迁、单阶段静态网格或全阶段 ZIP 资产包">
+              <option value="continuous">标准连续生长 (0%→100%)</option>
+              <option value="multi-clip">🌾 全阶段多动画栈 (单文件含 6 段动画)</option>
+              <option value="transition">🔀 自由阶段跃迁 (阶段 A → 阶段 B)</option>
+              <option value="static-stage">🪴 单阶段静态模型 (无骨骼纯静态网格)</option>
+              <option value="picked-fruit">🍎 单独导出采摘果实 (原点居中掉落物静态网格)</option>
+              <option value="stage-pack-zip">📦 全阶段独立资产包 (.zip 含发芽~枯萎)</option>
+            </select>
+            <select id="glb-opt-growth-frames" title="形态键关键帧采样密度（帧数越高弹性过冲越丝滑，文件略增大）">
+              <option value="8">8 帧 · 轻量</option>
+              <option value="12" selected>12 帧 · 推荐</option>
+              <option value="16">16 帧 · 丝滑</option>
+            </select>
+            <span id="glb-opt-growth-badge" style="font-size:11px;color:#2f6b47;font-weight:600"></span>
+          </div>
+          <div class="glb-bake-sub" id="glb-opt-stage-sub" hidden style="margin-top:5px;flex-wrap:wrap;gap:6px">
+            <span id="glb-opt-stage-range-wrap" style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px">
+              <span>起点</span>
+              <select id="glb-opt-stage-from">
+                ${FARM_STAGES.map(st => `<option value="${st.index}" ${st.index === 0 ? 'selected' : ''}>${st.index}·${st.icon}${st.label}</option>`).join('')}
+              </select>
+              <span>→ 终点</span>
+              <select id="glb-opt-stage-to">
+                ${FARM_STAGES.map(st => `<option value="${st.index}" ${st.index === 5 ? 'selected' : ''}>${st.index}·${st.icon}${st.label}</option>`).join('')}
+              </select>
+            </span>
+            <span id="glb-opt-stage-static-wrap" hidden style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px">
+              <span>导出阶段</span>
+              <select id="glb-opt-stage-static">
+                ${FARM_STAGES.map(st => `<option value="${st.index}" ${st.index === 4 ? 'selected' : ''}>${st.index}·${st.icon}${st.label} (${st.enLabel})</option>`).join('')}
+              </select>
+            </span>
+            <label id="glb-opt-stage-pack-wrap" hidden style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;cursor:pointer">
+              <input type="checkbox" id="glb-opt-stage-pack-anim" checked>
+              <span>每阶段带跃迁生长动画（取消则为 5 个纯静态阶段模型）</span>
+            </label>
+          </div>
+        </div>
+      </div>` : ''}
     </div>
     <div class="glb-pop-preview" id="glb-opt-summary"></div>
     <div class="glb-blender-bar" id="glb-blender-bar">
@@ -193,6 +251,22 @@ export function bindGlbExportPopover(host: GlbExportHost) {
   const bakeDlBtn = pop.querySelector<HTMLButtonElement>('#glb-opt-bake-download')!
   const bakeGrassCb = pop.querySelector<HTMLInputElement>('#glb-opt-bake-grass')!
   const windUvCb = pop.querySelector<HTMLInputElement>('#glb-opt-wind-uv')!
+  const growthRow = pop.querySelector<HTMLElement>('#glb-opt-growth-row')
+  const growthCb = pop.querySelector<HTMLInputElement>('#glb-opt-growth')
+  const growthDescEl = pop.querySelector<HTMLElement>('#glb-opt-growth-desc')
+  const growthFramesSel = pop.querySelector<HTMLSelectElement>('#glb-opt-growth-frames')
+  const growthBadgeEl = pop.querySelector<HTMLElement>('#glb-opt-growth-badge')
+  const stageModeSel = pop.querySelector<HTMLSelectElement>('#glb-opt-stage-mode')
+  const stageSubEl = pop.querySelector<HTMLElement>('#glb-opt-stage-sub')
+  const stageRangeWrap = pop.querySelector<HTMLElement>('#glb-opt-stage-range-wrap')
+  const stageFromSel = pop.querySelector<HTMLSelectElement>('#glb-opt-stage-from')
+  const stageToSel = pop.querySelector<HTMLSelectElement>('#glb-opt-stage-to')
+  const stageStaticWrap = pop.querySelector<HTMLElement>('#glb-opt-stage-static-wrap')
+  const stageStaticSel = pop.querySelector<HTMLSelectElement>('#glb-opt-stage-static')
+  const stagePackWrap = pop.querySelector<HTMLElement>('#glb-opt-stage-pack-wrap')
+  const stagePackAnimCb = pop.querySelector<HTMLInputElement>('#glb-opt-stage-pack-anim')
+  let userTouchedGrowth = false
+  let userTouchedStageMode = false
   const summaryEl = pop.querySelector<HTMLElement>('#glb-opt-summary')!
   const lodZipBtn = pop.querySelector<HTMLButtonElement>('#glb-opt-lod-zip')
   const blenderPopBtn = pop.querySelector<HTMLButtonElement>('#glb-opt-blender')
@@ -367,23 +441,50 @@ export function bindGlbExportPopover(host: GlbExportHost) {
 
   const confirmLabelForFormat = () => {
     const isDesktop = Boolean(getDesktopApi()?.saveExportBundle)
+    if (growthCb?.checked && stageModeSel?.value === 'stage-pack-zip') {
+      return isDesktop ? '导出全阶段资产包目录' : '导出全阶段资产包 (.zip)'
+    }
     if (exportFormat === 'fbx') return isDesktop ? '导出 FBX + TEX 目录' : '导出 FBX + TEX (.zip)'
     if (exportFormat === 'gltf-split') return isDesktop ? '拆分导出 glTF + 贴图' : '导出 glTF + 贴图 (.zip)'
     return '确认导出 GLB'
   }
 
-  const getOptions = (): ExportGlbOptions => ({
-    exportFormat,
-    mode: separateCb.checked ? 'separate' : 'merged',
-    excludeDecorations: noDecorCb.checked,
-    bakeBarkMoss: bakeMossCb.checked,
-    bakeProceduralBark: bakeNormalCb.checked,
-    bakeBarkNormal: bakeNormalCb.checked,
-    bakeBarkNormalSize: (Number(bakeSizeSel.value) as BakeResolution) || 512,
-    bakeBarkNormalConvention: (bakeConvSel.value === 'directx' ? 'directx' : 'opengl') as NormalMapConvention,
-    bakeGrassTexture: bakeGrassCb.checked,
-    exportWindUv: windUvCb.checked,
-  })
+  const getOptions = (): ExportGlbOptions => {
+    const growthInfo = host.getGrowthExport?.()
+    const wantGrowth = Boolean(growthCb && growthCb.checked && !growthCb.disabled && growthInfo)
+    const rawStageMode = stageModeSel?.value || 'continuous'
+    const isStageMode = rawStageMode !== 'continuous'
+    const stageExportMode = isStageMode ? (rawStageMode as StageExportMode) : undefined
+    const isStaticStage = wantGrowth && (stageExportMode === 'static-stage' || stageExportMode === 'picked-fruit')
+    const isPackAnimated = stageExportMode === 'stage-pack-zip' ? Boolean(stagePackAnimCb?.checked ?? true) : true
+    const emitGrowthAnim = wantGrowth && !isStaticStage && (stageExportMode !== 'stage-pack-zip' || isPackAnimated)
+    return {
+      exportFormat,
+      mode: separateCb.checked ? 'separate' : 'merged',
+      excludeDecorations: noDecorCb.checked,
+      bakeBarkMoss: bakeMossCb.checked,
+      bakeProceduralBark: bakeNormalCb.checked,
+      bakeBarkNormal: bakeNormalCb.checked,
+      bakeBarkNormalSize: (Number(bakeSizeSel.value) as BakeResolution) || 512,
+      bakeBarkNormalConvention: (bakeConvSel.value === 'directx' ? 'directx' : 'opengl') as NormalMapConvention,
+      bakeGrassTexture: bakeGrassCb.checked,
+      exportWindUv: windUvCb.checked,
+      ...(wantGrowth && growthInfo ? {
+        exportGrowthAnimation: emitGrowthAnim,
+        growthSpec: growthInfo.spec,
+        growthKeyframes: Number(growthFramesSel?.value) || 12,
+        growthBakeProvider: growthInfo.bakeProvider,
+        ...(stageExportMode ? { stageExportMode } : {}),
+        ...(stageExportMode === 'transition' ? {
+          fromStage: Number(stageFromSel?.value ?? 0),
+          toStage: Number(stageToSel?.value ?? 5),
+        } : {}),
+        ...(stageExportMode === 'static-stage' ? {
+          staticStage: Number(stageStaticSel?.value ?? 4),
+        } : {}),
+      } : {}),
+    }
+  }
 
   const refreshSummary = () => {
     fmtNoteEl.textContent = formatNotes[exportFormat]
@@ -427,16 +528,122 @@ export function bindGlbExportPopover(host: GlbExportHost) {
             : '将自动烘焙默认程序化树皮的无缝 BaseColor + Normal PNG'
       }
     }
+    if (growthCb && growthRow) {
+      const growthInfo = host.getGrowthExport?.()
+      const growthSupported = Boolean(growthInfo)
+      if (!growthSupported) {
+        growthCb.disabled = true
+        growthRow?.classList?.add('is-disabled')
+        if (growthFramesSel) growthFramesSel.disabled = true
+        if (stageModeSel) stageModeSel.disabled = true
+        if (stageSubEl) stageSubEl.hidden = true
+        if (growthDescEl) {
+          growthDescEl.textContent = '当前模型暂不支持生长动画导出'
+        }
+        if (growthBadgeEl) growthBadgeEl.textContent = ''
+      } else {
+        growthCb.disabled = false
+        growthRow?.classList?.remove('is-disabled')
+        if (!userTouchedGrowth) growthCb.checked = true
+        if (stageModeSel && !userTouchedStageMode && growthInfo) {
+          if (growthInfo.spec.preset === 'farm-stages') {
+            const a = growthInfo.spec.fromStage ?? 0
+            const b = growthInfo.spec.toStage ?? 5
+            if (Math.abs(a) < 1e-3 && Math.abs(b - 5) < 1e-3) {
+              stageModeSel.value = 'multi-clip'
+            } else {
+              stageModeSel.value = 'transition'
+              if (stageFromSel) stageFromSel.value = String(Math.round(a))
+              if (stageToSel) stageToSel.value = String(Math.round(b))
+            }
+          } else {
+            stageModeSel.value = 'continuous'
+          }
+        }
+        const curStageMode = stageModeSel?.value || 'continuous'
+        const cropFruits = listCropHarvestFruits(root)
+        const pickedOpt = stageModeSel?.querySelector<HTMLOptionElement>('option[value="picked-fruit"]')
+        if (pickedOpt) {
+          pickedOpt.hidden = cropFruits.length === 0
+          pickedOpt.disabled = cropFruits.length === 0
+          if (cropFruits.length === 0 && curStageMode === 'picked-fruit' && stageModeSel) {
+            stageModeSel.value = 'continuous'
+          }
+        }
+        const effStageMode = stageModeSel?.value || 'continuous'
+        if (stageModeSel) stageModeSel.disabled = !growthCb.checked
+        if (growthFramesSel) {
+          growthFramesSel.disabled = !growthCb.checked || effStageMode === 'static-stage' || effStageMode === 'picked-fruit'
+          growthFramesSel.hidden = effStageMode === 'static-stage' || effStageMode === 'picked-fruit' || effStageMode === 'multi-clip'
+        }
+        if (stageSubEl) {
+          const showSub = growthCb.checked && (effStageMode === 'transition' || effStageMode === 'static-stage' || effStageMode === 'stage-pack-zip')
+          stageSubEl.hidden = !showSub
+          if (stageRangeWrap) stageRangeWrap.hidden = effStageMode !== 'transition'
+          if (stageStaticWrap) stageStaticWrap.hidden = effStageMode !== 'static-stage'
+          if (stagePackWrap) stagePackWrap.hidden = effStageMode !== 'stage-pack-zip'
+        }
+        const harvestHint = cropFruits.length > 0
+          ? (separateCb.checked
+              ? `；已拆分为 Crop_Body + ${cropFruits.length} 个独立果实 Mesh (Fruit_01..${String(cropFruits.length).padStart(2, '0')}) 及采摘骨骼`
+              : `；内嵌 Root + ${cropFruits.length} 根独立果实采摘子骨骼 (Bone_Fruit_01..${String(cropFruits.length).padStart(2, '0')})，支持引擎按骨骼隐藏/缩放采摘`)
+          : ''
+        if (growthDescEl) {
+          if (effStageMode === 'multi-clip') {
+            growthDescEl.textContent = `单文件内嵌成熟态 SkeletalMesh + 30 个共享阶段形态键 + 6 段独立命名动画栈（01_Sprout ~ 06_FullLifecycle）${harvestHint}！`
+          } else if (effStageMode === 'transition') {
+            growthDescEl.textContent = `导出选定起点阶段 → 终点阶段（如「开花 → 结果」）的独立生长跃迁动画序列${harvestHint}`
+          } else if (effStageMode === 'static-stage') {
+            growthDescEl.textContent = `直接烘焙所选农场阶段的纯静态 3D 模型${cropFruits.length > 0 && separateCb.checked ? `（包含 Crop_Body + ${cropFruits.length} 个枢轴对齐蒂部的独立果实 Mesh）` : '（适合大面积农田 Instanced Static Mesh 实例化）'}`
+          } else if (effStageMode === 'picked-fruit') {
+            growthDescEl.textContent = '单独导出成熟态采摘果实静态模型（含宿存果蒂/苞叶/花盘，自动原点 XZ 居中且底部贴地 y = 0，供角色手持、掉落物理或背包图标使用）'
+          } else if (effStageMode === 'stage-pack-zip') {
+            growthDescEl.textContent = '一键批量生成 01_Sprout ~ 05_Withered 五个阶段文件 + 共享贴图 + manifest.json 清单压缩包'
+          } else {
+            growthDescEl.textContent = exportFormat === 'fbx'
+              ? '内嵌 FBX 7.4 Root 骨骼蒙皮 + BlendShape 形态键 + DeformPercent 动画曲线（UE5 原生推荐格式）'
+              : '自动绑定 Root 根骨骼蒙皮 + glTF 2.0 形态键与动画轨道，Unreal / Unity / Blender 导入即播'
+          }
+        }
+        if (growthBadgeEl && growthInfo) {
+          const meta = GROWTH_PRESETS[growthInfo.spec.preset]
+          growthBadgeEl.textContent = effStageMode === 'multi-clip'
+            ? `🌾 6 段动画栈 · 30 形态键${cropFruits.length > 0 ? ` · ${cropFruits.length} 果实骨骼` : ''}`
+            : effStageMode === 'picked-fruit'
+              ? '🍎 独立采摘果实 (y=0 居中)'
+              : (growthInfo.label ?? `${meta.icon} ${meta.label} · ${growthInfo.spec.duration.toFixed(1)}s`)
+        }
+      }
+    }
     const opts = getOptions()
-    const info = inspectGlbExport(root, opts)
+    confirmBtn.textContent = confirmLabelForFormat()
+    const info = opts.stageExportMode === 'picked-fruit'
+      ? { ...inspectGlbExport(root, { ...opts, mode: 'merged', stageExportMode: undefined, exportGrowthAnimation: false }), meshCount: 1 }
+      : inspectGlbExport(root, opts)
     bakeSizeSel.disabled = !canBakeBark
     bakeConvSel.disabled = !canBakeBark
     bakeDlBtn.disabled = !canBakeBark
     confirmBtn.disabled = info.meshCount === 0
     if (blenderPopBtn) blenderPopBtn.disabled = info.meshCount === 0
-    if (lodZipBtn) lodZipBtn.disabled = info.meshCount === 0
-    const modeLabel = opts.mode === 'merged' ? '1 个合并网格（多材质槽）' : `${info.meshCount} 个独立网格`
+    if (lodZipBtn) lodZipBtn.disabled = info.meshCount === 0 || opts.stageExportMode === 'picked-fruit'
+    const modeLabel = opts.stageExportMode === 'picked-fruit'
+      ? '1 个独立采摘果实静态网格 (原点居中)'
+      : (opts.mode === 'merged' ? '1 个合并网格（多材质槽）' : `${info.meshCount} 个独立网格`)
     const tags: string[] = []
+    const summaryCropFruits = listCropHarvestFruits(root)
+    if (opts.stageExportMode === 'multi-clip') {
+      tags.push(`<span class="glb-decor-tag">🌾 全阶段多动画栈 (6 段动画 · 30 形态键${summaryCropFruits.length > 0 ? ` · ${summaryCropFruits.length} 果实采摘骨骼` : ''})</span>`)
+    } else if (opts.stageExportMode === 'transition') {
+      tags.push(`<span class="glb-decor-tag">🔀 阶段跃迁 (${FARM_STAGES[Number(opts.fromStage ?? 0)]?.label} → ${FARM_STAGES[Number(opts.toStage ?? 5)]?.label})</span>`)
+    } else if (opts.stageExportMode === 'static-stage') {
+      tags.push(`<span class="glb-decor-tag">🪴 静态阶段 (${FARM_STAGES[Number(opts.staticStage ?? 4)]?.label})</span>`)
+    } else if (opts.stageExportMode === 'picked-fruit') {
+      tags.push('<span class="glb-decor-tag">🍎 独立采摘果实掉落物 (XZ=0 · minY=0)</span>')
+    } else if (opts.stageExportMode === 'stage-pack-zip') {
+      tags.push('<span class="glb-decor-tag">📦 全阶段资产包 (01_Sprout~05_Withered)</span>')
+    } else if (opts.exportGrowthAnimation) {
+      tags.push(`<span class="glb-decor-tag">🌱 生长动画 (${opts.growthKeyframes ?? 12} 形态键 · ${(opts.growthSpec?.duration ?? 1.8).toFixed(1)}s)</span>`)
+    }
     if (info.excludedDecorations > 0) tags.push(`<span class="glb-decor-tag">已去除 ${info.excludedDecorations} 个装饰网格</span>`)
     const convLabel = opts.bakeBarkNormalConvention === 'directx' ? 'DX' : 'GL'
     if (info.proceduralBarkMeshes > 0 && info.normalBakedMeshes > 0) {
@@ -464,10 +671,15 @@ export function bindGlbExportPopover(host: GlbExportHost) {
     const vcolHint = info.vertexColorOnlyMaterials.length > 0
       ? `<div class="glb-vcol-hint">💡 标有「仅顶点色 COLOR_0」的材质（如未烘焙贴图的实体 3D 草/岩石/花茎）不含位图；在 Blender/UE/Unity 中请启用顶点色（Color Attribute），或勾选上方第 5/6 项自动烘焙为 PNG 贴图。</div>`
       : ''
+    const ueGrowthHint = opts.exportGrowthAnimation
+      ? `<div class="glb-vcol-hint" style="background:#eef8f1;border-color:#bfe0ca;color:#1f5134">🎮 <b>Unreal Engine 导入指引</b>：${opts.stageExportMode === 'multi-clip'
+          ? '已自动挂载 <code>Root</code> 根骨骼蒙皮 + <b>20 个共享阶段形态键</b> + <b>6 段独立阶段动画序列</b>（<code>01_Sprout</code> ~ <code>06_FullLifecycle</code> + <code>Stage/Ripeness/Wither</code> 曲线）。'
+          : `已自动挂载 <code>Root</code> 根骨骼蒙皮 + ${opts.growthKeyframes ?? 12} 个形态键 + 动画序列。`}导入 UE5 推荐选择上方 <b>「FBX + TEX」</b> 或 <b>「GLB 单文件」</b>，在 UE 导入面板勾选 <b>Import Morph Targets</b> 与 <b>Import Animations</b> 即可直接生成 <code>SkeletalMesh</code> + 多段 <code>AnimSequence</code>。</div>`
+      : ''
     summaryEl.innerHTML = `
       <div class="glb-sum-top"><span>${modeLabel} · ${fmt.format(info.triangles)} 面</span>${tags.join('')}</div>
       <div class="glb-mat-chips">${chips || '<i>无材质</i>'}</div>
-      ${vcolHint}`
+      ${ueGrowthHint}${vcolHint}`
   }
 
   for (const btn of pop.querySelectorAll<HTMLButtonElement>('[data-exp-fmt]')) {
@@ -501,6 +713,25 @@ export function bindGlbExportPopover(host: GlbExportHost) {
   bakeConvSel.onchange = () => refreshSummary()
   bakeGrassCb.onchange = () => refreshSummary()
   windUvCb.onchange = () => refreshSummary()
+  if (growthCb) {
+    growthCb.onchange = () => {
+      userTouchedGrowth = true
+      refreshSummary()
+    }
+  }
+  if (growthFramesSel) {
+    growthFramesSel.onchange = () => refreshSummary()
+  }
+  if (stageModeSel) {
+    stageModeSel.onchange = () => {
+      userTouchedStageMode = true
+      refreshSummary()
+    }
+  }
+  if (stageFromSel) stageFromSel.onchange = () => refreshSummary()
+  if (stageToSel) stageToSel.onchange = () => refreshSummary()
+  if (stageStaticSel) stageStaticSel.onchange = () => refreshSummary()
+  if (stagePackAnimCb) stagePackAnimCb.onchange = () => refreshSummary()
 
   const nextFrame = () => new Promise<void>(resolve => {
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => resolve())
@@ -577,10 +808,14 @@ export function bindGlbExportPopover(host: GlbExportHost) {
     }
   }
 
-  const close = () => { pop.hidden = true }
+  const close = () => {
+    pop.hidden = true
+    host.onAfterExport?.()
+  }
   const open = () => {
     host.onBeforeExport?.()
     if (!host.getRoot()) {
+      host.onAfterExport?.()
       host.message(host.emptyMessage || '当前为空白工程，请先上传图片或添加部件', true)
       return
     }
@@ -679,7 +914,40 @@ export function bindGlbExportPopover(host: GlbExportHost) {
     try {
       await nextFrame()
       const rawFilename = host.getFilename(opts)
-      const baseSlug = rawFilename.replace(/\.(glb|gltf|fbx|zip)$/i, '')
+      const stageSuffix = opts.stageExportMode === 'multi-clip'
+        ? '-all-stages'
+        : opts.stageExportMode === 'transition'
+          ? `-${FARM_STAGES[Number(opts.fromStage ?? 0)]?.enLabel ?? 'S0'}-to-${FARM_STAGES[Number(opts.toStage ?? 5)]?.enLabel ?? 'S5'}`
+          : opts.stageExportMode === 'static-stage'
+            ? `-${FARM_STAGES[Number(opts.staticStage ?? 4)]?.clipSlug ?? 'Stage4'}`
+            : ''
+      const baseSlug = rawFilename.replace(/\.(glb|gltf|fbx|zip)$/i, '') + stageSuffix
+
+      if (opts.stageExportMode === 'stage-pack-zip') {
+        const cleanPackSlug = rawFilename.replace(/(-growth)?\.(glb|gltf|fbx|zip)$/i, '')
+        const packBundle = await exportStagePackZipBundle(root, cleanPackSlug, opts)
+        const folderName = `${cleanPackSlug}-stages-${exportFormat}`
+        const desktopRes = await tryDesktopSaveBundle(
+          folderName,
+          packBundle.files,
+          '选择农场全阶段资产包导出目录',
+        )
+        if (desktopRes.handled) {
+          if (desktopRes.canceled) {
+            host.message('已取消导出')
+            return
+          }
+          host.message(`已导出农场全阶段资产包（${packBundle.files.length} 个文件 + manifest.json）至 ${desktopRes.dirPath}`)
+          close()
+          return
+        }
+        const zipBlob = packBundle.toZipBlob()
+        const zipName = packBundle.primaryFilename
+        host.saveBlob(zipBlob, zipName)
+        host.message(`已导出农场全阶段资产包 ${zipName}（内含 01_Sprout~05_Withered + 共享贴图 + manifest.json）`)
+        close()
+        return
+      }
 
       if (exportFormat === 'gltf-split' || exportFormat === 'fbx') {
         const bundle = exportFormat === 'fbx'
@@ -691,12 +959,15 @@ export function bindGlbExportPopover(host: GlbExportHost) {
           bundle.files,
           exportFormat === 'fbx' ? '选择 FBX + TEX 导出目录' : '选择 glTF + 贴图导出目录',
         )
+        const animSuffix = opts.stageExportMode === 'multi-clip'
+          ? ` · 含 ${bundle.animationCount ?? 6} 段农场阶段动画栈`
+          : (opts.exportGrowthAnimation ? ` · 含生长动画(${opts.growthKeyframes ?? 12} 形态键 + Root 骨骼)` : '')
         if (desktopRes.handled) {
           if (desktopRes.canceled) {
             host.message('已取消导出')
             return
           }
-          host.message(`已拆分导出 ${bundle.primaryFilename} + ${bundle.textureFiles.length} 张 PNG 贴图至 ${desktopRes.dirPath}`)
+          host.message(`已拆分导出 ${bundle.primaryFilename} + ${bundle.textureFiles.length} 张 PNG 贴图至 ${desktopRes.dirPath}${animSuffix}`)
           close()
           return
         }
@@ -710,13 +981,13 @@ export function bindGlbExportPopover(host: GlbExportHost) {
           triangles: info.triangles,
         })
         host.saveBlob(zipBlob, zipName)
-        host.message(`已导出 ${zipName}（内含 ${bundle.primaryFilename} + ${bundle.textureFiles.length} 张独立 PNG 贴图）`)
+        host.message(`已导出 ${zipName}（内含 ${bundle.primaryFilename} + ${bundle.textureFiles.length} 张独立 PNG 贴图${animSuffix}）`)
         close()
         return
       }
 
       const blob = await host.exportBlob(opts)
-      const filename = rawFilename
+      const filename = `${baseSlug}.glb`
       activityLog.exportStep(`触发浏览器下载 ${filename}（${(blob.size / 1024).toFixed(1)} KB）`, {
         filename,
         bytes: blob.size,
@@ -733,7 +1004,8 @@ export function bindGlbExportPopover(host: GlbExportHost) {
         : (info.normalBakedMeshes > 0 ? `，已烘焙 ${info.normalBakedMeshes} 处高模法线+AO(${opts.bakeBarkNormalSize}² ${convTag})` : '')
       const grassTxt = info.grassBakedMeshes > 0 ? '，已烘焙草叶渐变贴图(64×256)' : ''
       const windTxt = info.windUvMeshes > 0 ? '，含 UV1 风动权重' : ''
-      host.message(`已导出 ${filename} · ${modeTxt}${decorTxt}${barkTxt}${grassTxt}${windTxt}`)
+      const growthTxt = opts.exportGrowthAnimation ? `，含生长动画(${opts.growthKeyframes ?? 12} 形态键)` : ''
+      host.message(`已导出 ${filename} · ${modeTxt}${decorTxt}${barkTxt}${grassTxt}${windTxt}${growthTxt}`)
       close()
     } catch (error) {
       activityLog.exportStep(`确认导出模型过程异常：${error instanceof Error ? error.message : String(error)}`, error, 'error')
@@ -745,6 +1017,7 @@ export function bindGlbExportPopover(host: GlbExportHost) {
       if (lodZipBtn) lodZipBtn.disabled = false
       host.triggerButton.disabled = false
       refreshSummary()
+      if (pop.hidden) host.onAfterExport?.()
     }
   }
 
@@ -889,6 +1162,7 @@ export function bindGlbExportPopover(host: GlbExportHost) {
       host.triggerButton.disabled = false
       if (latestBlenderStatus) applyBlenderStatusUi(latestBlenderStatus)
       refreshSummary()
+      if (pop.hidden) host.onAfterExport?.()
     }
   }
 

@@ -1,6 +1,7 @@
 import {
-  Box3, BufferAttribute, BufferGeometry, Color, Group, InstancedMesh, Matrix3, Matrix4, Mesh, MeshStandardMaterial,
-  ShadowMaterial, Texture, Vector3, type Material, type Object3D,
+  AnimationClip, Bone, Box3, BufferAttribute, BufferGeometry, Color, Group, InstancedMesh, Matrix3, Matrix4, Mesh,
+  MeshStandardMaterial, NumberKeyframeTrack, ShadowMaterial, Skeleton, SkinnedMesh, Texture, Uint16BufferAttribute,
+  Vector3, VectorKeyframeTrack, type KeyframeTrack, type Material, type Object3D,
 } from 'three'
 import { exportSceneToFbxBundle } from './export-fbx'
 import { createZipArchive, textureToPngBytes, type ExportArchiveFile } from './export-zip'
@@ -9,7 +10,13 @@ import {
   bakeGrassBladeGradientMap, bakeProceduralBarkMaps,
   type BakedGrassGradientResult, type BakedProceduralBarkResult, type ProceduralBarkUniformLike,
 } from './tree/bark-bake'
-import type { TrunkSpec } from './tree/spec'
+import {
+  createPlantGrowthRig, defaultGrowthSpecForAsset, extractPickedCropFruitScene, FARM_STAGES, hasCropGrowthRig,
+  parseGrowthSpec, resolveFarmStageIndex,
+  type CropHarvestFruitInfo, type GrowthAnimSpec, type GrowthClipDefinition, type StageExportMode,
+} from './tree/growth'
+import type { CropRigData } from './tree/crop'
+import type { TreeSpec, TrunkSpec } from './tree/spec'
 import { isWoodSculptActive, type BarkHeightField, type TrunkFeaturePlan } from './tree/wood-sculpt'
 import {
   bakedBarkMapsToPngDataUrls, bakeSculptedBarkMaps, bakeSculptedBarkMapsAsync,
@@ -18,6 +25,32 @@ import {
 
 export type BakeResolution = 512 | 1024 | 2048
 export type ExportFileFormat = 'glb' | 'gltf-split' | 'fbx'
+
+export interface HarvestBoneDefinition {
+  /** Child bone name under `Root` (`"Fruit_01"`, `"Fruit_02"`, ...). */
+  name: string
+  /** Bind-pose attachment socket `[x, y, z]` in `preparedRoot` coordinates (meters). */
+  position: [number, number, number]
+}
+
+export interface GrowthExportBakedData {
+  /** Per-source-mesh relative POSITION deltas for keyframes `0..K-1` (base = full-grown rest pose at t=1.0 or Stage 4). */
+  meshDeltas: Map<Mesh, Float32Array[]>
+  /** Optional per-instance local `[sx, sy, sz]` scale evaluator for InstancedMesh (e.g. painted grass in Scene Assembly). */
+  instanceScaleAt?: (instMesh: InstancedMesh, instanceIndex: number, globalT: number) => [number, sy: number, sz: number]
+  /** Morph target names (`growth_00`, ... or `stage_s000`, ...). Length K >= 1. */
+  targetNames: string[]
+  /** Optional normalized timestamps in `[0, 1)` for keyframes `0..K-1` (defaults to uniform `k / K`). */
+  sampleFractions?: Float32Array | number[]
+  /** Animation clip duration in seconds. */
+  duration: number
+  /** Primary glTF AnimationClip name (e.g. 'PlantGrowth' or '06_FullLifecycle'). */
+  clipName: string
+  /** Optional multi-clip / custom-curve definitions (used for 6-stage `multi-clip` and `A -> B` stage `transition` exports). */
+  clips?: GrowthClipDefinition[]
+  /** Optional per-fruit harvest child bones (`Fruit_01 .. Fruit_0N`) parented under `Root` for 1-Draw-Call bone-harvestable crops. */
+  harvestBones?: HarvestBoneDefinition[]
+}
 
 export interface ExportGlbOptions {
   /** Output format / packaging mode: 'glb' (single embedded file), 'gltf-split' (glTF + bin + textures/*.png), or 'fbx' (FBX 7.4 Binary + textures/*.png). */
@@ -45,6 +78,30 @@ export interface ExportGlbOptions {
   /** Export engine-ready vertex wind weights into standard glTF TEXCOORD_1 (uv1):
    *  u1 = primary height/trunk sway weight [0..1], v1 = leaf-edge / twig flutter weight [0..1]. */
   exportWindUv?: boolean
+  /** Bake plant growth animation as native glTF 2.0 Morph Targets + AnimationClip (Blender / Unity / UE playable). */
+  exportGrowthAnimation?: boolean
+  /** Growth animation parameters (defaults to 'bouncy-build' game/VFX preset). */
+  growthSpec?: GrowthAnimSpec
+  /** Number of Morph Target keyframes covering [0, 1 - 1/K] (recommended: 12; choices: 8 | 12 | 16). */
+  growthKeyframes?: number
+  /** Concentrate slightly denser keyframe timestamps over the high-acceleration burst/overshoot window. */
+  growthAdaptiveKeyframes?: boolean
+  /** Optional custom baker (used by Tree Studio with cached skeleton or Scene Assembly for staggered multi-plant + grass). */
+  growthBakeProvider?: (root: Object3D, keyframes: number, spec: GrowthAnimSpec, options?: ExportGlbOptions) => GrowthExportBakedData | undefined
+  /** Optional farm-stage export mode: `'multi-clip'` (single SkeletalMesh + 6 stage AnimStacks), `'transition'` (`fromStage -> toStage`), `'static-stage'` (single static stage mesh), or `'stage-pack-zip'` (batch `.zip`). */
+  stageExportMode?: StageExportMode
+  /** Target stage (`0..5` or `'seed'|'sprout'|'seedling'|'flowering'|'fruiting'|'withered'`) when `stageExportMode === 'static-stage'`. */
+  staticStage?: number | string
+  /** Start stage (`0..5` or stage id) when `stageExportMode === 'transition'`. */
+  fromStage?: number | string
+  /** End stage (`0..5` or stage id) when `stageExportMode === 'transition'`. */
+  toStage?: number | string
+  /** Selected stages to pack when `stageExportMode === 'stage-pack-zip'` (defaults to `[1, 2, 3, 4, 5]`). */
+  packStages?: (number | string)[]
+  /** Pose samples per stage interval in `multi-clip` mode (default 4 -> 20 shared morph targets). */
+  keyframesPerStage?: number
+  /** Optional 0-based fruit index when `stageExportMode === 'picked-fruit'` (defaults to first ripe Stage-4 fruit). */
+  pickedFruitIndex?: number
 }
 
 export interface GlbExportPreview {
@@ -63,14 +120,19 @@ export interface GlbExportPreview {
 }
 
 export interface ExportBundleResult {
-  format: 'gltf-split' | 'fbx'
+  format: 'gltf-split' | 'fbx' | 'stage-pack-zip'
   primaryFilename: string
   files: ExportArchiveFile[]
   textureFiles: string[]
   meshCount: number
   materialCount: number
+  animationCount?: number
+  animationNames?: string[]
+  boneNames?: string[]
   toZipBlob(): Blob
 }
+
+const PREPARED_GEO_BONE_INDICES = new WeakMap<BufferGeometry, Uint16Array>()
 
 const PREVIEW_ONLY_ATTRIBUTES = new Set(['leafCenter', 'leafCorner', 'shadeWeight', 'windWeight', 'pivotPos', 'barkMetric', 'rockData'])
 const PREVIEW_ONLY_USERDATA = new Set(['leafUniforms', 'barkUniforms', 'procUniforms', 'barkMap', 'windUniforms', 'rockUniforms'])
@@ -447,7 +509,12 @@ function synthesizeWindUv1(
   return new BufferAttribute(out, 2)
 }
 
-function cleanGeometry(src: BufferGeometry, bakedColor?: BufferAttribute, windUv1?: BufferAttribute): BufferGeometry {
+function cleanGeometry(
+  src: BufferGeometry,
+  bakedColor?: BufferAttribute,
+  windUv1?: BufferAttribute,
+  morphDeltas?: Float32Array[],
+): BufferGeometry {
   const out = new BufferGeometry()
   out.name = src.name
   if (src.index) out.setIndex(src.index)
@@ -466,6 +533,14 @@ function cleanGeometry(src: BufferGeometry, bakedColor?: BufferAttribute, windUv
   }
   if (windUv1) {
     out.setAttribute('uv1', windUv1)
+  }
+  const posAttr = out.getAttribute('position')
+  if (morphDeltas && morphDeltas.length > 0 && posAttr && morphDeltas[0].length === posAttr.count * 3) {
+    out.morphAttributes.position = morphDeltas.map(arr => new BufferAttribute(arr, 3))
+    out.morphTargetsRelative = true
+  } else if (src.morphAttributes?.position && src.morphAttributes.position.length > 0) {
+    out.morphAttributes.position = src.morphAttributes.position.slice()
+    out.morphTargetsRelative = src.morphTargetsRelative
   }
   for (const g of src.groups) out.addGroup(g.start, g.count, g.materialIndex)
   if (src.boundingBox) out.boundingBox = src.boundingBox.clone()
@@ -493,6 +568,7 @@ export function semanticMaterialName(mesh: Mesh, mat: Material): string {
     ? sanitizeMatToken((mat.userData.barkMap as { name: string }).name)
     : ''
 
+  if (mat.name && mat.name.startsWith('Mat_Crop_')) return mat.name
   if (mName.includes('underwater kelp') || matName === 'mat_underwater_kelp' || matName === 'underwaterkelp') return 'Mat_Underwater_Kelp'
   if (mName.includes('underwater coral') || matName === 'mat_underwater_coral' || matName === 'underwatercoral') return 'Mat_Underwater_Coral'
   if (mName.includes('underwater sponge') || matName === 'mat_underwater_sponge' || matName === 'underwatersponge') return 'Mat_Underwater_Sponge'
@@ -766,6 +842,7 @@ interface MergeEntry {
   matrix: Matrix4
   normalMatrix: Matrix3
   flipWinding: boolean
+  harvestBoneIndex?: number
 }
 
 /** Synthesizes valid per-vertex Terathon/MikkTSpace tangents (Tx, Ty, Tz, w) for an entry lacking `tangent`
@@ -875,6 +952,8 @@ function mergeEntriesIntoSingleMesh(entries: MergeEntry[], name: string): Mesh {
   let anyUv1 = false
   let anyColor = false
   let anyTangent = false
+  let anyHarvestBone = false
+  let morphTargetCount = 0
   for (const e of nonEmptyEntries) {
     const pos = e.geometry.getAttribute('position')
     if (!pos) continue
@@ -884,6 +963,9 @@ function mergeEntriesIntoSingleMesh(entries: MergeEntry[], name: string): Mesh {
     if (e.geometry.getAttribute('uv1')) anyUv1 = true
     if (e.geometry.getAttribute('color')) anyColor = true
     if (e.geometry.getAttribute('tangent')) anyTangent = true
+    if ((e.harvestBoneIndex ?? 0) > 0) anyHarvestBone = true
+    const mPos = e.geometry.morphAttributes?.position
+    if (mPos && mPos.length > morphTargetCount) morphTargetCount = mPos.length
   }
 
   const positions = new Float32Array(totalVerts * 3)
@@ -892,11 +974,16 @@ function mergeEntriesIntoSingleMesh(entries: MergeEntry[], name: string): Mesh {
   const uvs = anyUv ? new Float32Array(totalVerts * 2) : undefined
   const uv1s = anyUv1 ? new Float32Array(totalVerts * 2) : undefined
   const tangents = anyTangent ? new Float32Array(totalVerts * 4) : undefined
+  const vertexBoneIndices = anyHarvestBone ? new Uint16Array(totalVerts) : undefined
+  const mergedMorphs = morphTargetCount > 0
+    ? Array.from({ length: morphTargetCount }, () => new Float32Array(totalVerts * 3))
+    : undefined
   const indices = totalVerts > 65535 ? new Uint32Array(totalIndices) : new Uint16Array(totalIndices)
 
   const geo = new BufferGeometry()
   geo.name = name
   const v = new Vector3()
+  const dVec = new Vector3()
   const n = new Vector3()
   const nLocal = new Vector3()
   const tanLocal = new Vector3()
@@ -925,12 +1012,34 @@ function mergeEntriesIntoSingleMesh(entries: MergeEntry[], name: string): Mesh {
         : undefined
       const baseVertex = vCursor
       const count = posAttr.count
+      const entryBoneIdx = Math.max(0, Math.trunc(e.harvestBoneIndex ?? 0))
+      if (vertexBoneIndices && entryBoneIdx > 0) {
+        vertexBoneIndices.fill(entryBoneIdx, vCursor, vCursor + count)
+      }
+      const entryMorphs = mergedMorphs ? e.geometry.morphAttributes?.position : undefined
+      const entryMorphRelative = e.geometry.morphTargetsRelative !== false
 
       for (let i = 0; i < count; i++) {
         v.fromBufferAttribute(posAttr, i).applyMatrix4(e.matrix)
         positions[(vCursor + i) * 3] = v.x
         positions[(vCursor + i) * 3 + 1] = v.y
         positions[(vCursor + i) * 3 + 2] = v.z
+
+        if (mergedMorphs && entryMorphs && entryMorphs.length > 0) {
+          const dstOff = (vCursor + i) * 3
+          const bx = entryMorphRelative ? 0 : posAttr.getX(i)
+          const by = entryMorphRelative ? 0 : posAttr.getY(i)
+          const bz = entryMorphRelative ? 0 : posAttr.getZ(i)
+          for (let mt = 0; mt < entryMorphs.length; mt++) {
+            const ma = entryMorphs[mt]
+            if (!ma || i >= ma.count) continue
+            dVec.set(ma.getX(i) - bx, ma.getY(i) - by, ma.getZ(i) - bz).applyMatrix3(linearMat)
+            const outM = mergedMorphs[mt]
+            outM[dstOff] = dVec.x
+            outM[dstOff + 1] = dVec.y
+            outM[dstOff + 2] = dVec.z
+          }
+        }
 
         if (normAttr) {
           nLocal.fromBufferAttribute(normAttr, i)
@@ -1066,6 +1175,13 @@ function mergeEntriesIntoSingleMesh(entries: MergeEntry[], name: string): Mesh {
   if (uvs) geo.setAttribute('uv', new BufferAttribute(uvs, 2))
   if (uv1s) geo.setAttribute('uv1', new BufferAttribute(uv1s, 2))
   if (tangents) geo.setAttribute('tangent', new BufferAttribute(tangents, 4))
+  if (mergedMorphs && mergedMorphs.length > 0) {
+    geo.morphAttributes.position = mergedMorphs.map(arr => new BufferAttribute(arr, 3))
+    geo.morphTargetsRelative = true
+  }
+  if (vertexBoneIndices) {
+    PREPARED_GEO_BONE_INDICES.set(geo, vertexBoneIndices)
+  }
   geo.setIndex(new BufferAttribute(finalIndices, 1))
   geo.computeBoundingBox()
   geo.computeBoundingSphere()
@@ -1080,7 +1196,10 @@ function mergeEntriesIntoSingleMesh(entries: MergeEntry[], name: string): Mesh {
 /** Bakes a Three.js `InstancedMesh` (e.g. UE-style painted grass clusters) into a standard
  *  non-instanced `BufferGeometry` in local mesh space, applying every instance matrix & color
  *  so Blender, Unity, Unreal, and glTF viewers open painted foliage 1:1 without extensions. */
-function bakeInstancedMeshGeometry(instMesh: InstancedMesh): BufferGeometry | undefined {
+function bakeInstancedMeshGeometry(
+  instMesh: InstancedMesh,
+  growthBaked?: GrowthExportBakedData,
+): BufferGeometry | undefined {
   const count = instMesh.count
   const src = instMesh.geometry
   const posAttr = src.getAttribute('position')
@@ -1097,12 +1216,16 @@ function bakeInstancedMeshGeometry(instMesh: InstancedMesh): BufferGeometry | un
   const uvAttr = src.getAttribute('uv') as BufferAttribute | undefined
   const hasInstColor = Boolean(instMesh.instanceColor)
   const wantColor = Boolean(colAttr || hasInstColor)
+  const morphK = growthBaked?.instanceScaleAt ? growthBaked.targetNames.length : 0
 
   const positions = new Float32Array(totalVerts * 3)
   const normals = new Float32Array(totalVerts * 3)
   const colors = wantColor ? new Float32Array(totalVerts * 3) : undefined
   const uvs = uvAttr ? new Float32Array(totalVerts * 2) : undefined
   const windWeights = new Float32Array(totalVerts)
+  const instMorphDeltas = morphK > 0
+    ? Array.from({ length: morphK }, () => new Float32Array(totalVerts * 3))
+    : undefined
   const indices = totalVerts > 65535 ? new Uint32Array(totalIndices) : new Uint16Array(totalIndices)
 
   // Compute instance-local Y range so grass roots stay strictly 0 regardless of terrain hill elevation
@@ -1122,7 +1245,10 @@ function bakeInstancedMeshGeometry(instMesh: InstancedMesh): BufferGeometry | un
   const normMat = new Matrix3()
   const instCol = new Color(1, 1, 1)
   const v = new Vector3()
+  const mv = new Vector3()
   const n = new Vector3()
+  const instScales = morphK > 0 ? new Float32Array(morphK * 3) : undefined
+  const sampleFracs = growthBaked?.sampleFractions
   let vCursor = 0
   let iCursor = 0
 
@@ -1133,12 +1259,42 @@ function bakeInstancedMeshGeometry(instMesh: InstancedMesh): BufferGeometry | un
     if (hasInstColor) instMesh.getColorAt(k, instCol)
     else instCol.setRGB(1, 1, 1)
 
+    let instHasMorph = false
+    if (instScales && growthBaked?.instanceScaleAt) {
+      for (let kf = 0; kf < morphK; kf++) {
+        const tKf = sampleFracs && kf < sampleFracs.length ? sampleFracs[kf] : kf / morphK
+        const [sx, sy, sz] = growthBaked.instanceScaleAt(instMesh, k, tKf)
+        instScales[kf * 3] = sx
+        instScales[kf * 3 + 1] = sy
+        instScales[kf * 3 + 2] = sz
+        if (Math.abs(sx - 1) > 1e-5 || Math.abs(sy - 1) > 1e-5 || Math.abs(sz - 1) > 1e-5) {
+          instHasMorph = true
+        }
+      }
+    }
+
     const baseVertex = vCursor
     for (let i = 0; i < vPerInst; i++) {
-      v.fromBufferAttribute(posAttr, i).applyMatrix4(mat4)
-      positions[(vCursor + i) * 3] = v.x
-      positions[(vCursor + i) * 3 + 1] = v.y
-      positions[(vCursor + i) * 3 + 2] = v.z
+      const lx = posAttr.getX(i), ly = posAttr.getY(i), lz = posAttr.getZ(i)
+      v.set(lx, ly, lz).applyMatrix4(mat4)
+      const o3 = (vCursor + i) * 3
+      positions[o3] = v.x
+      positions[o3 + 1] = v.y
+      positions[o3 + 2] = v.z
+
+      if (instMorphDeltas && instScales && instHasMorph) {
+        const dyLocal = ly - instMinY
+        for (let kf = 0; kf < morphK; kf++) {
+          const sx = instScales[kf * 3]
+          const sy = instScales[kf * 3 + 1]
+          const sz = instScales[kf * 3 + 2]
+          mv.set(lx * sx, instMinY + dyLocal * sy, lz * sz).applyMatrix4(mat4)
+          const dm = instMorphDeltas[kf]
+          dm[o3] = mv.x - v.x
+          dm[o3 + 1] = mv.y - v.y
+          dm[o3 + 2] = mv.z - v.z
+        }
+      }
 
       if (normAttr) {
         n.fromBufferAttribute(normAttr, i).applyMatrix3(normMat)
@@ -1200,6 +1356,10 @@ function bakeInstancedMeshGeometry(instMesh: InstancedMesh): BufferGeometry | un
   if (colors) out.setAttribute('color', new BufferAttribute(colors, 3))
   if (uvs) out.setAttribute('uv', new BufferAttribute(uvs, 2))
   out.setAttribute('windWeight', new BufferAttribute(windWeights, 1))
+  if (instMorphDeltas && instMorphDeltas.length > 0) {
+    out.morphAttributes.position = instMorphDeltas.map(arr => new BufferAttribute(arr, 3))
+    out.morphTargetsRelative = true
+  }
   out.setIndex(new BufferAttribute(indices, 1))
   out.computeBoundingBox()
   out.computeBoundingSphere()
@@ -1252,6 +1412,20 @@ function sliceGeometryGroup(src: BufferGeometry, start: number, count: number): 
       }
       out.setAttribute(name, new BufferAttribute(nextArr, itemSize, attr.normalized))
     }
+    const srcMorphPos = src.morphAttributes?.position
+    if (srcMorphPos && srcMorphPos.length > 0) {
+      out.morphAttributes.position = srcMorphPos.map(ma => {
+        const nextArr = new Float32Array(used.length * 3)
+        for (let i = 0; i < used.length; i++) {
+          const vIdx = used[i]
+          nextArr[i * 3] = ma.getX(vIdx)
+          nextArr[i * 3 + 1] = ma.getY(vIdx)
+          nextArr[i * 3 + 2] = ma.getZ(vIdx)
+        }
+        return new BufferAttribute(nextArr, 3)
+      })
+      out.morphTargetsRelative = src.morphTargetsRelative
+    }
     const finalIdx = used.length <= 65535 ? new Uint16Array(newIdx) : newIdx
     out.setIndex(new BufferAttribute(finalIdx, 1))
   } else {
@@ -1264,6 +1438,20 @@ function sliceGeometryGroup(src: BufferGeometry, start: number, count: number): 
       const nextArr = new Ctor(n * itemSize)
       nextArr.set(attr.array.subarray(start * itemSize, end * itemSize))
       out.setAttribute(name, new BufferAttribute(nextArr, itemSize, attr.normalized))
+    }
+    const srcMorphPos = src.morphAttributes?.position
+    if (srcMorphPos && srcMorphPos.length > 0) {
+      out.morphAttributes.position = srcMorphPos.map(ma => {
+        const nextArr = new Float32Array(n * 3)
+        for (let i = 0; i < n; i++) {
+          const vIdx = start + i
+          nextArr[i * 3] = ma.getX(vIdx)
+          nextArr[i * 3 + 1] = ma.getY(vIdx)
+          nextArr[i * 3 + 2] = ma.getZ(vIdx)
+        }
+        return new BufferAttribute(nextArr, 3)
+      })
+      out.morphTargetsRelative = src.morphTargetsRelative
     }
   }
   return out
@@ -1324,6 +1512,7 @@ function prepareGlbSceneInternal(
   tempDisposables?: { dispose(): void }[],
   stripBrokenTextures = false,
   prebakedNormals?: Map<BufferGeometry, BakedBarkMaps>,
+  growthBaked?: GrowthExportBakedData,
 ): Object3D {
   const mode = options.mode ?? 'separate'
   const excludeDecorations = Boolean(options.excludeDecorations)
@@ -1471,7 +1660,7 @@ function prepareGlbSceneInternal(
       const flipWinding = relMatrix.determinant() < 0
 
       if (node instanceof InstancedMesh) {
-        const bakedInst = bakeInstancedMeshGeometry(node)
+        const bakedInst = bakeInstancedMeshGeometry(node, growthBaked)
         if (!bakedInst) return
         tempDisposables?.push(bakedInst)
         const rawMat = Array.isArray(node.material) ? node.material[0] : node.material
@@ -1487,6 +1676,10 @@ function prepareGlbSceneInternal(
       }
 
       const windUv1 = exportWindUv ? synthesizeWindUv1(node.geometry, node, relMatrix, windYMin, windHeightSpan) : undefined
+      const nodeMorphDeltas = growthBaked?.meshDeltas.get(node)
+      const nodeHarvestBone = typeof node.userData?.harvestBoneIndex === 'number'
+        ? Math.max(0, Math.trunc(node.userData.harvestBoneIndex))
+        : 0
       const nodePos = node.geometry?.getAttribute('position')
       if (!nodePos || nodePos.count === 0) return
       if (node.geometry.index && node.geometry.index.count === 0) return
@@ -1502,11 +1695,11 @@ function prepareGlbSceneInternal(
           const bakedCol = grassRes.normalizedColors ?? (barkBake
             ? bakeBarkMossToColorAttr(node.geometry, barkBake.u, node.matrixWorld, barkBake.includeMoss, hasProceduralColorMap)
             : undefined)
-          const cleanAll = cleanGeometry(node.geometry, bakedCol, windUv1)
+          const cleanAll = cleanGeometry(node.geometry, bakedCol, windUv1, nodeMorphDeltas)
           const sub = sliceGeometryGroup(cleanAll, g.start, g.count)
           const subPos = sub.getAttribute('position')
           if (!subPos || subPos.count === 0) continue
-          entries.push({ geometry: sub, material: grassRes.material, matrix: relMatrix, normalMatrix, flipWinding })
+          entries.push({ geometry: sub, material: grassRes.material, matrix: relMatrix, normalMatrix, flipWinding, harvestBoneIndex: nodeHarvestBone })
         }
       } else {
         const rawMat = Array.isArray(node.material) ? node.material[0] : node.material
@@ -1517,10 +1710,10 @@ function prepareGlbSceneInternal(
         const bakedCol = grassRes.normalizedColors ?? (barkBake
           ? bakeBarkMossToColorAttr(node.geometry, barkBake.u, node.matrixWorld, barkBake.includeMoss, hasProceduralColorMap)
           : undefined)
-        const geo = cleanGeometry(node.geometry, bakedCol, windUv1)
+        const geo = cleanGeometry(node.geometry, bakedCol, windUv1, nodeMorphDeltas)
         const geoPos = geo.getAttribute('position')
         if (!geoPos || geoPos.count === 0) return
-        entries.push({ geometry: geo, material: grassRes.material, matrix: relMatrix, normalMatrix, flipWinding })
+        entries.push({ geometry: geo, material: grassRes.material, matrix: relMatrix, normalMatrix, flipWinding, harvestBoneIndex: nodeHarvestBone })
       }
     })
 
@@ -1552,7 +1745,7 @@ function prepareGlbSceneInternal(
     let copy: Object3D
     if (node instanceof Mesh) {
       if (node instanceof InstancedMesh) {
-        const bakedInst = bakeInstancedMeshGeometry(node)
+        const bakedInst = bakeInstancedMeshGeometry(node, growthBaked)
         if (!bakedInst) return undefined
         tempDisposables?.push(bakedInst)
         const rawMat = Array.isArray(node.material) ? node.material[0] : node.material
@@ -1582,7 +1775,8 @@ function prepareGlbSceneInternal(
           ? node.material.map(processOneMat)
           : processOneMat(node.material)
         const barkBake = resolveBarkColorBake(rawMat, bakeBarkMoss, hasProceduralColorMap)
-        const canCacheGeo = !barkBake && !grassNormColors && !exportWindUv
+        const nodeMorphDeltas = growthBaked?.meshDeltas.get(node)
+        const canCacheGeo = !barkBake && !grassNormColors && !exportWindUv && !nodeMorphDeltas
         let geo = canCacheGeo ? geometryCache.get(node.geometry) : undefined
         if (!geo) {
           const bakedCol = grassNormColors ?? (barkBake
@@ -1590,7 +1784,7 @@ function prepareGlbSceneInternal(
             : undefined)
           const relMatrix = exportWindUv ? invRoot.clone().multiply(node.matrixWorld) : undefined
           const windUv1 = relMatrix ? synthesizeWindUv1(node.geometry, node, relMatrix, windYMin, windHeightSpan) : undefined
-          geo = cleanGeometry(node.geometry, bakedCol, windUv1)
+          geo = cleanGeometry(node.geometry, bakedCol, windUv1, nodeMorphDeltas)
           const needsUv = (Array.isArray(mat) ? mat : [mat]).some(m => m instanceof MeshStandardMaterial && Boolean(m.map || m.normalMap || m.roughnessMap || m.aoMap))
           if (needsUv && !geo.getAttribute('uv')) {
             const fallbackUv = synthesizeTriplanarUv(geo)
@@ -2061,20 +2255,407 @@ function inspectPreparedSceneForLog(prepared: Object3D) {
   }
 }
 
+function sanitizeAnimNodeName(raw: string, used: Set<string>, fallbackIdx: number): string {
+  const cleaned = raw
+    .replace(/[^A-Za-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48)
+  const base = cleaned && /^[A-Za-z_]/.test(cleaned) ? cleaned : `PlantMesh_${fallbackIdx}`
+  let name = base
+  let suffix = 2
+  while (used.has(name)) {
+    name = `${base}_${suffix++}`
+  }
+  used.add(name)
+  return name
+}
+
+function resolveCropHarvestBones(root: Object3D): HarvestBoneDefinition[] | undefined {
+  const foundRigs = new Map<CropRigData, Object3D>()
+  root.traverse(obj => {
+    if (!(obj instanceof Mesh)) return
+    const rig = obj.geometry?.userData?.cropRigData as CropRigData | undefined
+    if (rig && rig.harvestFruits && rig.harvestFruits.length > 0 && !foundRigs.has(rig)) {
+      foundRigs.set(rig, obj.parent ?? root)
+    }
+  })
+  // Attach per-fruit child bones cleanly on single-crop exports (Tree Studio / `buildTree` / `tree_export_glb`)
+  if (foundRigs.size !== 1) return undefined
+  const [[rig, cropParent]] = Array.from(foundRigs.entries())
+  const fruits: CropHarvestFruitInfo[] = rig.harvestFruits ?? []
+  if (fruits.length === 0) return undefined
+
+  root.updateWorldMatrix(true, true)
+  const invRoot = root.matrixWorld.clone().invert()
+  const relToRoot = invRoot.multiply(cropParent.matrixWorld)
+  const pt = new Vector3()
+
+  return fruits.map(info => {
+    pt.set(info.pivot[0], info.pivot[1], info.pivot[2]).applyMatrix4(relToRoot)
+    return {
+      name: info.boneName,
+      position: [
+        Number(pt.x.toFixed(5)),
+        Number(pt.y.toFixed(5)),
+        Number(pt.z.toFixed(5)),
+      ],
+    }
+  })
+}
+
+function resolveGrowthBakedData(
+  root: Object3D,
+  options: ExportGlbOptions,
+): GrowthExportBakedData | undefined {
+  if (options.stageExportMode === 'static-stage' || options.stageExportMode === 'picked-fruit') return undefined
+  const wantStageAnim = options.stageExportMode === 'multi-clip' || options.stageExportMode === 'transition'
+  if (!options.exportGrowthAnimation && !wantStageAnim) return undefined
+  const isCropAsset = hasCropGrowthRig(root)
+  const harvestBones = isCropAsset ? resolveCropHarvestBones(root) : undefined
+  const rawSpec = options.growthSpec ?? ((wantStageAnim || isCropAsset) ? defaultGrowthSpecForAsset(root) : undefined)
+  const spec = parseGrowthSpec(rawSpec)
+  const keyframes = Math.max(4, Math.min(32, Math.round(options.growthKeyframes ?? 12)))
+  if (options.growthBakeProvider) {
+    const provided = options.growthBakeProvider(root, keyframes, spec, options)
+    if (provided) {
+      return harvestBones && !provided.harvestBones
+        ? { ...provided, harvestBones }
+        : provided
+    }
+  }
+  const treeSpec = root.userData?.spec as TreeSpec | undefined
+  const cachedSkeleton = root.userData?.skeleton as import('./tree/skeleton').Skeleton | undefined
+  const rig = createPlantGrowthRig(root, { spec: treeSpec, skeleton: cachedSkeleton })
+
+  const isStaged = wantStageAnim || spec.preset === 'farm-stages'
+  if (isStaged) {
+    const fromS = options.fromStage !== undefined
+      ? resolveFarmStageIndex(options.fromStage, 0)
+      : (spec.fromStage ?? 0)
+    const toS = options.toStage !== undefined
+      ? resolveFarmStageIndex(options.toStage, 5)
+      : (spec.toStage ?? 5)
+    const effMode: 'multi-clip' | 'transition' = options.stageExportMode === 'transition'
+      ? 'transition'
+      : options.stageExportMode === 'multi-clip'
+        ? 'multi-clip'
+        : (Math.abs(fromS) < 1e-4 && Math.abs(toS - 5) < 1e-4 ? 'multi-clip' : 'transition')
+    const stageBaked = rig.bakeStageAnimations(spec, {
+      mode: effMode,
+      fromStage: fromS,
+      toStage: toS,
+      keyframesPerStage: options.keyframesPerStage,
+      keyframes: Math.max(5, keyframes + 1),
+    })
+    if (stageBaked.meshDeltas.size === 0 || stageBaked.targetNames.length === 0) return undefined
+    return {
+      meshDeltas: stageBaked.meshDeltas,
+      targetNames: stageBaked.targetNames,
+      duration: stageBaked.duration,
+      clipName: stageBaked.clipName,
+      clips: stageBaked.clips,
+      ...(harvestBones ? { harvestBones } : {}),
+    }
+  }
+
+  const baked = rig.bakeMorphTargets(spec, keyframes, undefined, {
+    adaptiveKeyframes: Boolean(options.growthAdaptiveKeyframes),
+  })
+  if (baked.length === 0) return undefined
+  const meshDeltas = new Map<Mesh, Float32Array[]>()
+  for (const b of baked) meshDeltas.set(b.mesh, b.deltas)
+  return {
+    meshDeltas,
+    targetNames: baked[0].targetNames,
+    sampleFractions: baked[0].sampleFractions,
+    duration: spec.duration,
+    clipName: 'PlantGrowth',
+    ...(harvestBones ? { harvestBones } : {}),
+  }
+}
+
+function prepareSceneWithOptionalStaticStage(
+  group: Object3D,
+  options: ExportGlbOptions,
+  tempDisposables: { dispose(): void }[],
+  prebakedNormals: Awaited<ReturnType<typeof prebakeSculptedBarkMapsAsync>>,
+  growthBaked: GrowthExportBakedData | undefined,
+): Object3D {
+  if (options.stageExportMode === 'picked-fruit') {
+    const picked = extractPickedCropFruitScene(group, options.pickedFruitIndex)
+    if (!picked) {
+      throw new Error('当前植物不含可独立导出的采摘果实网格（请先切换到农场作物）')
+    }
+    tempDisposables.push(picked.geometry)
+    return prepareGlbSceneInternal(
+      picked.scene,
+      { ...options, mode: 'merged', exportGrowthAnimation: false },
+      tempDisposables,
+      true,
+      prebakedNormals,
+      undefined,
+    )
+  }
+  if (options.stageExportMode !== 'static-stage') {
+    return prepareGlbSceneInternal(group, options, tempDisposables, true, prebakedNormals, growthBaked)
+  }
+  const treeSpec = group.userData?.spec as TreeSpec | undefined
+  const cachedSkeleton = group.userData?.skeleton as import('./tree/skeleton').Skeleton | undefined
+  const gSpec = parseGrowthSpec(options.growthSpec ?? { preset: 'farm-stages' })
+  const targetS = resolveFarmStageIndex(options.staticStage ?? options.toStage ?? gSpec.toStage, 4)
+  const rig = createPlantGrowthRig(group, { spec: treeSpec, skeleton: cachedSkeleton })
+  rig.applyStage(targetS, gSpec)
+  try {
+    return prepareGlbSceneInternal(
+      group,
+      { ...options, exportGrowthAnimation: false },
+      tempDisposables,
+      true,
+      prebakedNormals,
+      undefined,
+    )
+  } finally {
+    rig.reset()
+  }
+}
+
+function isIdentityMatrix4(m: Matrix4, eps = 1e-6): boolean {
+  const e = m.elements
+  return (
+    Math.abs(e[0] - 1) <= eps && Math.abs(e[4]) <= eps && Math.abs(e[8]) <= eps && Math.abs(e[12]) <= eps &&
+    Math.abs(e[1]) <= eps && Math.abs(e[5] - 1) <= eps && Math.abs(e[9]) <= eps && Math.abs(e[13]) <= eps &&
+    Math.abs(e[2]) <= eps && Math.abs(e[6]) <= eps && Math.abs(e[10] - 1) <= eps && Math.abs(e[14]) <= eps &&
+    Math.abs(e[3]) <= eps && Math.abs(e[7]) <= eps && Math.abs(e[11]) <= eps && Math.abs(e[15] - 1) <= eps
+  )
+}
+
+/**
+ * Attaches glTF 2.0 `morphTargetInfluences`, `morphTargetDictionary`, a single `Root` Bone + `SkinnedMesh`
+ * skinning wrapper (required by Unreal Engine 5 to auto-import as `SkeletalMesh` + `USkeleton` + `AnimSequence`
+ * instead of a static mesh), and builds 1..N `AnimationClip`s (`Root.position` + `weights` channels).
+ */
+function attachGrowthMorphAnimations(
+  prepared: Object3D,
+  growthBaked: GrowthExportBakedData | undefined,
+): AnimationClip[] {
+  if (!growthBaked || growthBaked.targetNames.length < 1) return []
+  const targetNames = growthBaked.targetNames
+  const K = targetNames.length
+  const duration = Math.max(0.2, growthBaked.duration)
+  const sampleFracs = growthBaked.sampleFractions
+
+  const targetNodes: Mesh[] = []
+  prepared.traverse(node => {
+    if (!(node instanceof Mesh)) return
+    const morphPos = node.geometry.morphAttributes?.position
+    if (morphPos && morphPos.length === K) targetNodes.push(node)
+  })
+  if (targetNodes.length === 0) return []
+
+  const dict: Record<string, number> = {}
+  for (let i = 0; i < K; i++) dict[targetNames[i]] = i
+
+  prepared.updateMatrixWorld(true)
+  const invPrep = prepared.matrixWorld.clone().invert()
+
+  const usedNames = new Set<string>()
+  if (prepared.name) usedNames.add(prepared.name)
+  const rootBone = new Bone()
+  rootBone.name = sanitizeAnimNodeName('Root', usedNames, 0)
+  prepared.add(rootBone)
+
+  const allBones: Bone[] = [rootBone]
+  const boneInverses: Matrix4[] = [new Matrix4()]
+  for (const hb of growthBaked.harvestBones ?? []) {
+    const childBone = new Bone()
+    childBone.name = sanitizeAnimNodeName(hb.name, usedNames, allBones.length)
+    childBone.position.set(hb.position[0], hb.position[1], hb.position[2])
+    rootBone.add(childBone)
+    allBones.push(childBone)
+    boneInverses.push(new Matrix4().makeTranslation(-hb.position[0], -hb.position[1], -hb.position[2]))
+  }
+  rootBone.updateMatrixWorld(true)
+  const sharedSkeleton = new Skeleton(allBones, boneInverses)
+
+  const vTmp = new Vector3()
+  const nTmp = new Vector3()
+  const linMat = new Matrix3()
+  const normMat = new Matrix3()
+  const skinnedMeshes: SkinnedMesh[] = []
+  let meshSeq = 0
+
+  for (const node of targetNodes) {
+    const geo = node.geometry
+    const posAttr = geo.getAttribute('position') as BufferAttribute | undefined
+    if (!posAttr || posAttr.count === 0) continue
+    const vCount = posAttr.count
+    const relMat = invPrep.clone().multiply(node.matrixWorld)
+
+    // Bake non-identity local transform (e.g. separate mode) so every SkinnedMesh sits cleanly
+    // at scene root with identity bindMatrix (satisfies Khronos SKINNED_NODE_NON_ROOT & shares 1 Skeleton in UE5!)
+    if (!isIdentityMatrix4(relMat)) {
+      linMat.setFromMatrix4(relMat)
+      normMat.getNormalMatrix(relMat)
+      for (let i = 0; i < vCount; i++) {
+        vTmp.fromBufferAttribute(posAttr, i).applyMatrix4(relMat)
+        posAttr.setXYZ(i, vTmp.x, vTmp.y, vTmp.z)
+      }
+      posAttr.needsUpdate = true
+      const normAttr = geo.getAttribute('normal') as BufferAttribute | undefined
+      if (normAttr) {
+        for (let i = 0; i < vCount; i++) {
+          nTmp.fromBufferAttribute(normAttr, i).applyMatrix3(normMat)
+          if (nTmp.lengthSq() > 1e-10) nTmp.normalize()
+          else nTmp.set(0, 1, 0)
+          normAttr.setXYZ(i, nTmp.x, nTmp.y, nTmp.z)
+        }
+        normAttr.needsUpdate = true
+      }
+      const morphPos = geo.morphAttributes.position
+      if (morphPos) {
+        for (const ma of morphPos) {
+          for (let i = 0; i < ma.count; i++) {
+            vTmp.set(ma.getX(i), ma.getY(i), ma.getZ(i)).applyMatrix3(linMat)
+            ma.setXYZ(i, vTmp.x, vTmp.y, vTmp.z)
+          }
+          ma.needsUpdate = true
+        }
+      }
+      if (relMat.determinant() < 0 && geo.index) {
+        const idx = geo.index
+        for (let i = 0; i + 2 < idx.count; i += 3) {
+          const b = idx.getX(i + 1)
+          const c = idx.getX(i + 2)
+          idx.setX(i + 1, c)
+          idx.setX(i + 2, b)
+        }
+        idx.needsUpdate = true
+      }
+      geo.computeBoundingBox()
+      geo.computeBoundingSphere()
+    }
+
+    const vBoneArr = PREPARED_GEO_BONE_INDICES.get(geo)
+    const meshBoneFallback = typeof node.userData?.harvestBoneIndex === 'number'
+      ? Math.trunc(node.userData.harvestBoneIndex)
+      : 0
+    const skinIndices = new Uint16Array(vCount * 4)
+    const skinWeights = new Float32Array(vCount * 4)
+    for (let i = 0; i < vCount; i++) {
+      const rawB = vBoneArr && i < vBoneArr.length ? vBoneArr[i] : meshBoneFallback
+      skinIndices[i * 4] = rawB >= 0 && rawB < allBones.length ? rawB : 0
+      skinWeights[i * 4] = 1
+    }
+    geo.setAttribute('skinIndex', new Uint16BufferAttribute(skinIndices, 4))
+    geo.setAttribute('skinWeight', new BufferAttribute(skinWeights, 4))
+    geo.morphTargetsRelative = true
+
+    const cleanUd = { ...(node.userData ?? {}) }
+    delete cleanUd.harvestBoneIndex
+    delete cleanUd.harvestBoneName
+
+    const skinned = new SkinnedMesh(geo, node.material)
+    skinned.name = sanitizeAnimNodeName(node.name || `PlantMesh_${meshSeq}`, usedNames, meshSeq)
+    meshSeq++
+    skinned.visible = node.visible
+    skinned.castShadow = node.castShadow
+    skinned.receiveShadow = node.receiveShadow
+    skinned.userData = cleanUd
+    skinned.morphTargetDictionary = { ...dict }
+    skinned.morphTargetInfluences = new Array(K).fill(0)
+
+    const oldParent = node.parent
+    if (oldParent) {
+      oldParent.remove(node)
+      let cur: Object3D | null = oldParent
+      while (cur && cur !== prepared && !(cur instanceof Mesh) && cur.children.length === 0) {
+        const up: Object3D | null = cur.parent
+        up?.remove(cur)
+        cur = up
+      }
+    }
+    prepared.add(skinned)
+    skinned.updateMatrixWorld(true)
+    skinned.bind(sharedSkeleton, new Matrix4())
+    skinnedMeshes.push(skinned)
+  }
+
+  if (skinnedMeshes.length === 0) {
+    prepared.remove(rootBone)
+    return []
+  }
+
+  if (growthBaked.clips && growthBaked.clips.length > 0) {
+    return growthBaked.clips.map(clipDef => {
+      const T = Math.max(2, clipDef.times.length)
+      const clipDur = Math.max(0.2, clipDef.duration)
+      const times = new Float32Array(T)
+      for (let j = 0; j < T; j++) times[j] = clipDef.times[j] ?? clipDur
+      const flatWeights = new Float32Array(T * K)
+      for (let j = 0; j < T; j++) {
+        for (let m = 0; m < K; m++) {
+          flatWeights[j * K + m] = clipDef.morphWeights[m]?.[j] ?? 0
+        }
+      }
+      const clipTracks: KeyframeTrack[] = [
+        new VectorKeyframeTrack(
+          `${rootBone.name}.position`,
+          new Float32Array([0, clipDur]),
+          new Float32Array([0, 0, 0, 0, 0, 0]),
+        ),
+        ...skinnedMeshes.map(sm => new NumberKeyframeTrack(
+          `${sm.name}.morphTargetInfluences`,
+          times,
+          flatWeights.slice(),
+        )),
+      ]
+      return new AnimationClip(clipDef.name, clipDur, clipTracks)
+    })
+  }
+
+  const times = new Float32Array(K + 1)
+  for (let j = 0; j < K; j++) {
+    const f = sampleFracs && j < sampleFracs.length ? sampleFracs[j] : j / K
+    times[j] = Math.max(0, Math.min(1, f)) * duration
+  }
+  times[K] = duration
+
+  const flatWeights = new Float32Array((K + 1) * K)
+  for (let j = 0; j < K; j++) {
+    flatWeights[j * K + j] = 1
+  }
+
+  const tracks: KeyframeTrack[] = [
+    new VectorKeyframeTrack(
+      `${rootBone.name}.position`,
+      new Float32Array([0, duration]),
+      new Float32Array([0, 0, 0, 0, 0, 0]),
+    ),
+    ...skinnedMeshes.map(sm => new NumberKeyframeTrack(
+      `${sm.name}.morphTargetInfluences`,
+      times,
+      flatWeights.slice(),
+    )),
+  ]
+  return [new AnimationClip(growthBaked.clipName || 'PlantGrowth', duration, tracks)]
+}
+
 export async function exportGlb(group: Object3D, options: ExportGlbOptions = {}) {
   const started = typeof performance !== 'undefined' ? performance.now() : Date.now()
-  activityLog.exportStep(`开始导出 GLB（${options.mode === 'separate' ? '独立分体' : '整体合并'}）`, {
+  activityLog.exportStep(`开始导出 GLB（${options.mode === 'separate' ? '独立分体' : '整体合并'}${options.exportGrowthAnimation ? ' · 含生长动画' : ''}）`, {
     rootName: group.name || '(unnamed)',
-    options,
+    options: { ...options, growthBakeProvider: options.growthBakeProvider ? '[custom]' : undefined },
   })
   const { GLTFExporter } = await import('three/addons/exporters/GLTFExporter.js')
   const tempDisposables: { dispose(): void }[] = []
   try {
     const prebakedNormals = await prebakeSculptedBarkMapsAsync(group, options, tempDisposables)
-    const prepared = prepareGlbSceneInternal(group, options, tempDisposables, true, prebakedNormals)
+    const growthBaked = resolveGrowthBakedData(group, options)
+    const prepared = prepareSceneWithOptionalStaticStage(group, options, tempDisposables, prebakedNormals, growthBaked)
+    const growthClips = attachGrowthMorphAnimations(prepared, growthBaked)
     const preDiag = inspectPreparedSceneForLog(prepared)
     activityLog.exportStep(
-      `GLB 预处理完成：${preDiag.meshCount} 网格 · ${preDiag.materials.length} 材质 · ${preDiag.uniqueTextureCount} 张贴图`,
+      `GLB 预处理完成：${preDiag.meshCount} 网格 · ${preDiag.materials.length} 材质 · ${preDiag.uniqueTextureCount} 张贴图${growthClips.length > 0 ? ` · ${growthClips.length} 段生长动画 / ${growthBaked!.targetNames.length} 形态键` : ''}`,
       preDiag,
     )
     if (preDiag.issues.length > 0) {
@@ -2085,13 +2666,25 @@ export async function exportGlb(group: Object3D, options: ExportGlbOptions = {})
       )
     }
     const encodeStart = typeof performance !== 'undefined' ? performance.now() : Date.now()
-    const bytes = await new GLTFExporter().parseAsync(prepared, { binary: true, onlyVisible: false })
+    const exporter = new GLTFExporter()
+    exporter.register(() => ({
+      name: 'VS_MeshNameWriter',
+      writeMesh(mesh: Mesh, meshDef: Record<string, unknown>) {
+        const nm = mesh.name || mesh.geometry?.name
+        if (nm && !meshDef.name) meshDef.name = nm
+      },
+    }))
+    const bytes = await exporter.parseAsync(prepared, {
+      binary: true,
+      onlyVisible: false,
+      ...(growthClips.length > 0 ? { animations: growthClips } : {}),
+    })
     if (!(bytes instanceof ArrayBuffer)) throw new Error('GLB 导出未生成二进制文件')
     const encodeMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - encodeStart)
     const totalMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - started)
     const glbDiag = inspectGlbBinary(bytes)
     activityLog.exportStep(
-      `GLB 编码完成：${(bytes.byteLength / 1024).toFixed(1)} KB（${glbDiag.meshCount} 网格 · ${glbDiag.materialCount} 材质 · ${glbDiag.textureCount} 贴图 · ${glbDiag.imageCount} 图像 · 编码 ${encodeMs} ms / 总计 ${totalMs} ms）`,
+      `GLB 编码完成：${(bytes.byteLength / 1024).toFixed(1)} KB（${glbDiag.meshCount} 网格 · ${glbDiag.materialCount} 材质 · ${glbDiag.textureCount} 贴图 · ${glbDiag.imageCount} 图像${glbDiag.animationCount > 0 ? ` · ${glbDiag.animationCount} 动画 / ${glbDiag.morphTargetCount} 形态键` : ''} · 编码 ${encodeMs} ms / 总计 ${totalMs} ms）`,
       glbDiag,
     )
     if (!glbDiag.valid) {
@@ -2131,6 +2724,19 @@ export async function exportGlb(group: Object3D, options: ExportGlbOptions = {})
   }
 }
 
+/**
+ * Canonical animated plant/tree/crop GLB exporter: always enables growth animation
+ * (`exportGrowthAnimation: true` by default — automatically selecting `'farm-stages'` 6-clip
+ * `30`-Morph-Target lifecycle animation for Farm Crops and `'bouncy-build'` Q-bouncy elastic
+ * growth for all Trees / Shrubs / Vines / Underwater / Clay / AI / Sketch plants).
+ */
+export async function exportAnimatedPlantGlb(group: Object3D, options: ExportGlbOptions = {}) {
+  return exportGlb(group, {
+    exportGrowthAnimation: options.stageExportMode !== 'static-stage' && options.stageExportMode !== 'picked-fruit',
+    ...options,
+  })
+}
+
 function sanitizeExportBaseName(raw: string): string {
   const clean = raw.replace(/\.(glb|gltf|fbx|zip)$/i, '').replace(/[^A-Za-z0-9_\-\u4e00-\u9fa5]+/g, '_').replace(/^_+|_+$/g, '')
   return clean ? clean.slice(0, 64) : 'vegetation'
@@ -2156,7 +2762,9 @@ export async function exportSplitGltfBundle(
   const tempDisposables: { dispose(): void }[] = []
   try {
     const prebakedNormals = await prebakeSculptedBarkMapsAsync(group, options, tempDisposables)
-    const prepared = prepareGlbSceneInternal(group, options, tempDisposables, true, prebakedNormals)
+    const growthBaked = resolveGrowthBakedData(group, options)
+    const prepared = prepareSceneWithOptionalStaticStage(group, options, tempDisposables, prebakedNormals, growthBaked)
+    const growthClips = attachGrowthMorphAnimations(prepared, growthBaked)
     const preDiag = inspectPreparedSceneForLog(prepared)
     // 1. Collect every unique texture per material channel, encode to PNG once, and temporarily detach
     //    from materials before GLTFExporter so we never waste CPU base64-encoding & re-decoding images
@@ -2225,7 +2833,19 @@ export async function exportSplitGltfBundle(
     }
     let glbArrayBuf: ArrayBuffer
     try {
-      const parsed = await new GLTFExporter().parseAsync(prepared, { binary: true, onlyVisible: false })
+      const exporter = new GLTFExporter()
+      exporter.register(() => ({
+        name: 'VS_MeshNameWriter',
+        writeMesh(mesh: Mesh, meshDef: Record<string, unknown>) {
+          const nm = mesh.name || mesh.geometry?.name
+          if (nm && !meshDef.name) meshDef.name = nm
+        },
+      }))
+      const parsed = await exporter.parseAsync(prepared, {
+        binary: true,
+        onlyVisible: false,
+        ...(growthClips.length > 0 ? { animations: growthClips } : {}),
+      })
       if (!(parsed instanceof ArrayBuffer)) throw new Error('glTF 拆分导出未能生成二进制缓冲区')
       glbArrayBuf = parsed
     } finally {
@@ -2342,6 +2962,9 @@ export async function exportSplitGltfBundle(
       textureFiles,
       meshCount: preDiag.meshCount,
       materialCount: preDiag.materials.length,
+      animationCount: growthClips.length,
+      animationNames: growthClips.map(c => c.name),
+      ...(growthClips.length > 0 ? { boneNames: ['Root', ...(growthBaked?.harvestBones?.map(b => b.name) ?? [])] } : {}),
       toZipBlob: () => {
         const zip = createZipArchive(files)
         return new Blob([zip as unknown as BlobPart], { type: 'application/zip' })
@@ -2371,12 +2994,21 @@ export async function exportFbxBundle(
   const tempDisposables: { dispose(): void }[] = []
   try {
     const prebakedNormals = await prebakeSculptedBarkMapsAsync(group, options, tempDisposables)
-    const prepared = prepareGlbSceneInternal(group, options, tempDisposables, true, prebakedNormals)
-    const fbx = await exportSceneToFbxBundle(prepared, cleanBase)
+    const growthBaked = resolveGrowthBakedData(group, options)
+    const prepared = prepareSceneWithOptionalStaticStage(group, options, tempDisposables, prebakedNormals, growthBaked)
+    const fbx = await exportSceneToFbxBundle(prepared, cleanBase, growthBaked ? {
+      targetNames: growthBaked.targetNames,
+      sampleFractions: growthBaked.sampleFractions,
+      duration: growthBaked.duration,
+      clipName: growthBaked.clipName,
+      clips: growthBaked.clips,
+      harvestBones: growthBaked.harvestBones,
+      resolveVertexBoneIndices: geo => PREPARED_GEO_BONE_INDICES.get(geo),
+    } : undefined)
     const totalMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - started)
     activityLog.exportStep(
-      `FBX + TEX 编码完成：${fbx.files.length} 个文件（${(fbx.fbxBytes.length / 1024).toFixed(1)} KB FBX · ${fbx.meshCount} 网格 · ${fbx.materialCount} 材质 · ${fbx.textureFiles.length} 张外部 PNG · ${totalMs} ms）`,
-      { primaryFilename: `${cleanBase}.fbx`, files: fbx.files.map(f => ({ path: f.path, bytes: f.data.length })) },
+      `FBX + TEX 编码完成：${fbx.files.length} 个文件（${(fbx.fbxBytes.length / 1024).toFixed(1)} KB FBX · ${fbx.meshCount} 网格 · ${fbx.materialCount} 材质 · ${fbx.textureFiles.length} 张外部 PNG${fbx.morphTargetCount ? ` · ${fbx.animationStackCount} 段生长动画 / ${fbx.morphTargetCount} 形态键` : ''} · ${totalMs} ms）`,
+      { primaryFilename: `${cleanBase}.fbx`, files: fbx.files.map(f => ({ path: f.path, bytes: f.data.length })), animations: fbx.animationNames, bones: fbx.boneNames },
     )
     return {
       format: 'fbx',
@@ -2385,6 +3017,9 @@ export async function exportFbxBundle(
       textureFiles: fbx.textureFiles,
       meshCount: fbx.meshCount,
       materialCount: fbx.materialCount,
+      animationCount: fbx.animationStackCount,
+      animationNames: fbx.animationNames,
+      ...(fbx.boneNames ? { boneNames: fbx.boneNames } : {}),
       toZipBlob: () => {
         const zip = createZipArchive(fbx.files)
         return new Blob([zip as unknown as BlobPart], { type: 'application/zip' })
@@ -2392,5 +3027,147 @@ export async function exportFbxBundle(
     }
   } finally {
     for (const d of tempDisposables) d.dispose()
+  }
+}
+
+/**
+ * Batch-exports a multi-stage farm crop asset pack (`.zip`) containing per-stage model files
+ * (`01_Sprout` .. `05_Withered`, either animated per-stage transition clips or lightweight static meshes),
+ * shared deduplicated `textures/*.png`, and a machine-readable `manifest.json` for UE5 / Unity / Godot / Blender.
+ */
+export async function exportStagePackZipBundle(
+  group: Object3D,
+  baseName: string,
+  options: ExportGlbOptions = {},
+): Promise<ExportBundleResult> {
+  const started = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  const cleanBase = sanitizeExportBaseName(baseName)
+  const itemFormat: ExportFileFormat = options.exportFormat ?? 'fbx'
+  const animated = Boolean(options.exportGrowthAnimation)
+  const rawStages = options.packStages && options.packStages.length > 0
+    ? options.packStages
+    : [1, 2, 3, 4, 5]
+  const stageIndices = Array.from(new Set(
+    rawStages.map(s => Math.round(resolveFarmStageIndex(s, 4))),
+  )).sort((a, b) => a - b)
+
+  const files: ExportArchiveFile[] = []
+  const seenTexPaths = new Set<string>()
+  const textureFiles: string[] = []
+  let totalMeshCount = 0
+  let maxMatCount = 0
+  const stageManifestEntries: {
+    stage: number
+    id: string
+    label: string
+    enLabel: string
+    animated: boolean
+    fromStage?: number
+    toStage: number
+    file: string
+    bytes: number
+  }[] = []
+
+  const baseSpec = parseGrowthSpec(options.growthSpec ?? { preset: 'farm-stages' })
+
+  for (const sIdx of stageIndices) {
+    const meta = FARM_STAGES[sIdx] ?? FARM_STAGES[4]
+    const stageFileBase = `${cleanBase}_${meta.clipSlug}`
+    const fromS = Math.max(0, sIdx - 1)
+    const stageDur = Math.max(0.4, meta.defaultTransitionSec * (baseSpec.duration / 6.0))
+    const perStageOpts: ExportGlbOptions = animated && sIdx > 0
+      ? {
+          ...options,
+          exportGrowthAnimation: true,
+          stageExportMode: 'transition',
+          fromStage: fromS,
+          toStage: sIdx,
+          growthSpec: { ...baseSpec, preset: 'farm-stages', duration: stageDur, fromStage: fromS, toStage: sIdx },
+        }
+      : {
+          ...options,
+          exportGrowthAnimation: false,
+          stageExportMode: 'static-stage',
+          staticStage: sIdx,
+        }
+
+    if (itemFormat === 'glb') {
+      const blob = await exportGlb(group, perStageOpts)
+      const bytes = new Uint8Array(await blob.arrayBuffer())
+      const filePath = `${stageFileBase}.glb`
+      files.push({ path: filePath, data: bytes })
+      totalMeshCount++
+      stageManifestEntries.push({
+        stage: sIdx,
+        id: meta.id,
+        label: meta.label,
+        enLabel: meta.enLabel,
+        animated: Boolean(animated && sIdx > 0),
+        ...(animated && sIdx > 0 ? { fromStage: fromS } : {}),
+        toStage: sIdx,
+        file: filePath,
+        bytes: bytes.byteLength,
+      })
+    } else {
+      const bundle = itemFormat === 'gltf-split'
+        ? await exportSplitGltfBundle(group, stageFileBase, perStageOpts)
+        : await exportFbxBundle(group, stageFileBase, perStageOpts)
+      totalMeshCount += bundle.meshCount
+      if (bundle.materialCount > maxMatCount) maxMatCount = bundle.materialCount
+      for (const f of bundle.files) {
+        if (f.path.startsWith('textures/')) {
+          if (seenTexPaths.has(f.path.toLowerCase())) continue
+          seenTexPaths.add(f.path.toLowerCase())
+          textureFiles.push(f.path)
+        }
+        files.push(f)
+      }
+      const primary = bundle.files.find(f => f.path === bundle.primaryFilename)
+      stageManifestEntries.push({
+        stage: sIdx,
+        id: meta.id,
+        label: meta.label,
+        enLabel: meta.enLabel,
+        animated: Boolean(animated && sIdx > 0),
+        ...(animated && sIdx > 0 ? { fromStage: fromS } : {}),
+        toStage: sIdx,
+        file: bundle.primaryFilename,
+        bytes: primary?.data.byteLength ?? 0,
+      })
+    }
+  }
+
+  const manifest = {
+    generator: 'Vegetation Studio Farm Stage Exporter',
+    baseName: cleanBase,
+    format: itemFormat,
+    animatedTransitions: animated,
+    stages: stageManifestEntries,
+    textures: textureFiles,
+  }
+  files.push({
+    path: 'manifest.json',
+    data: new TextEncoder().encode(JSON.stringify(manifest, null, 2)),
+  })
+
+  const totalMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - started)
+  activityLog.exportStep(
+    `农场全阶段资产包编码完成：${stageManifestEntries.length} 个阶段 (${itemFormat.toUpperCase()} · ${animated ? '分段生长动画' : '静态模型'}) + ${textureFiles.length} 张共享贴图 · ${totalMs} ms`,
+    manifest,
+  )
+
+  return {
+    format: 'stage-pack-zip',
+    primaryFilename: `${cleanBase}-stages-pack.zip`,
+    files,
+    textureFiles,
+    meshCount: totalMeshCount,
+    materialCount: Math.max(1, maxMatCount),
+    animationCount: animated ? stageManifestEntries.filter(e => e.animated).length : 0,
+    animationNames: animated ? stageManifestEntries.filter(e => e.animated).map(e => FARM_STAGES[e.stage]?.clipSlug ?? e.id) : [],
+    toZipBlob: () => {
+      const zip = createZipArchive(files)
+      return new Blob([zip as unknown as BlobPart], { type: 'application/zip' })
+    },
   }
 }

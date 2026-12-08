@@ -11,13 +11,14 @@ export const MCP_SERVER_INFO = {
 }
 
 export const MCP_SERVER_INSTRUCTIONS = [
-  'MANDATORY ASSET PIPELINE (Hard Gates G0-G5): Whenever creating, replicating, or upgrading stylized 3D plants, trees, shrubs, flowers, grasses, groundcovers, rocks, or diorama scenes in Vegetation Studio, activate and strictly enforce global skill `vegetation-studio-asset-pipeline` (`~/.gemini/config/skills/vegetation-studio-asset-pipeline/SKILL.md`):',
+  'MANDATORY ASSET PIPELINE (Hard Gates G0-G6): Whenever creating, replicating, or upgrading stylized 3D plants, trees, shrubs, flowers, grasses, groundcovers, farm crops, rocks, or diorama scenes in Vegetation Studio, activate and strictly enforce global skill `vegetation-studio-asset-pipeline` (`~/.gemini/config/skills/vegetation-studio-asset-pipeline/SKILL.md`) and project rule `AGENTS.md` / `docs/growth-animation-algorithm.md`:',
   '- G0 Topology Match: Do NOT shoehorn incompatible legacy presets by tweaking sliders when geometry topology differs.',
   '- G1 3-View Blueprint: For single-view references, generate/inspect multi-view turnarounds before writing geometry or calling MCP mutations; get plan approval for batch (>=3) assets.',
   '- G2 Benchmark Sign-off: For batch (>=3) assets, perfect 1-3 representative benchmarks first and obtain user sign-off before rolling out the rest.',
-  '- G3 Zero-Halo 512 Textures: Extract 512x512 RGBA textures with distance-transform RGB dilation and visually audit on split light/dark backdrops; respect inkAspect.',
-  '- G4 Visual Multi-View / Cross-Engine Loop: Inspect Hero 3/4 + Top renders (and Blender Cycles reload for Route C2 rocks) via read_file before delivery.',
+  '- G3 Zero-Halo 512 / Sculpted 1024 PBR Textures: Extract 512x512 RGBA leaf/flower textures with distance-transform RGB dilation (audit on split light/dark backdrops; respect inkAspect); for 3D farm crops use 1024x1024 4x4 3-channel sculpted PBR maps (BaseColor + Normal + Roughness, 10% tile padding, analytical plush normals).',
+  '- G4 Visual Multi-View / Cross-Engine Loop: Inspect Hero 3/4 + Front + Side + Top renders (and Blender Cycles / UE5 FBX reload where applicable) via read_file before delivery.',
   '- G5 Contract & Live Verification: Pass tsc/vitest/build, back up & restore user data on desktop packaging, and visually verify live studio_screenshot output.',
+  '- G6 MANDATORY GROWTH ANIMATION ON ALL TREES & CROPS: Every tree, shrub, vine, underwater plant, clay plant, farm crop, or plant scene generated or exported in this project MUST carry growth animation by default (`exportGrowthAnimation: true` is default on `tree_export_glb`, `scene_export_glb`, and `clay_export_glb`). Non-crop plants use Q-Bouncy Continuous Growth (`bouncy-build`, 12 Morph Targets + Root bone skinning; verify `nanCount === 0` & `restMaxResidual === 0` via `tree_growth_control` / `scene_growth_control` probe). Farm crops (`kind === "crop"`) use 6-Stage Botanical + Q-Bouncy MG Multi-Clip Growth (`farm-stages` + `multi-clip`: 30 shared Morph Targets + 6 named clips `01_Sprout`..`06_FullLifecycle`, locked hypocotyl `<1.5mm`, in-place moving-UV leaf chlorosis). Never deliver static lifeless plants unless the user explicitly asks for `exportGrowthAnimation: false` or `stageExportMode: "static-stage"`.',
 ].join('\n')
 
 export const MCP_TOOLS = [
@@ -120,17 +121,116 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: 'tree_export_glb',
-    description: 'Export the active Tree Studio 3D plant directly to a .glb file on disk.',
+    name: 'tree_growth_control',
+    description: 'Control, scrub, configure, or probe the 60fps Plant Growth & 6-Stage Farm Lifecycle Animation in Tree Studio (supports all 12 plant kinds including farm crops: tomato, strawberry, sunflower, chili, corn). Choose presets (bouncy-build, magic-pop, botanical-unfold, spring-bloom, farm-stages), jump directly to discrete farm stages (0/seed, 1/sprout, 2/seedling, 3/flowering, 4/fruiting, 5/withered), configure A->B stage ranges, or run action="probe"/"probe-stages" for deterministic 6-stage silhouette & ripeness/wither telemetry.',
     inputSchema: {
       type: 'object',
       properties: {
-        outputPath: { type: 'string', description: 'Optional absolute .glb path. Defaults to <dataDir>/exports/<name>.glb.' },
-        mode: { type: 'string', enum: ['merged', 'separate'], default: 'merged' },
+        action: {
+          type: 'string',
+          enum: ['inspect', 'open', 'close', 'play', 'pause', 'replay', 'seek', 'configure', 'probe', 'probe-stages'],
+          default: 'inspect',
+          description: '"open"/"play"/"replay" start live animation; "seek" pauses at exact progress or farm stage; "close" resets to mature pose; "probe"/"probe-stages" returns multi-stage numeric bounds & invariants.',
+        },
+        progress: { type: 'number', minimum: 0, maximum: 1, description: 'Normalized growth progress [0..1].' },
+        stage: {
+          oneOf: [
+            { type: 'number', minimum: 0, maximum: 5 },
+            { type: 'string', enum: ['seed', 'sprout', 'seedling', 'flowering', 'fruiting', 'withered'] },
+          ],
+          description: 'Optional farm stage target (0=破土/seed, 1=发芽/sprout, 2=成苗/seedling, 3=开花/flowering, 4=结果/fruiting, 5=枯萎/withered). Automatically switches preset to "farm-stages".',
+        },
+        fromStage: {
+          oneOf: [
+            { type: 'number', minimum: 0, maximum: 5 },
+            { type: 'string', enum: ['seed', 'sprout', 'seedling', 'flowering', 'fruiting', 'withered'] },
+          ],
+          description: 'Optional start stage for A -> B stage transition playback.',
+        },
+        toStage: {
+          oneOf: [
+            { type: 'number', minimum: 0, maximum: 5 },
+            { type: 'string', enum: ['seed', 'sprout', 'seedling', 'flowering', 'fruiting', 'withered'] },
+          ],
+          description: 'Optional end stage for A -> B stage transition playback.',
+        },
+        preset: { type: 'string', enum: ['bouncy-build', 'magic-pop', 'botanical-unfold', 'spring-bloom', 'farm-stages'] },
+        params: {
+          type: 'object',
+          description: 'Optional GrowthAnimSpec patch: { duration (0.4..16), overshoot (0..0.65), cascade (0..1), uncurl (0..1), sproutTint (0..1), keepWood (bool), woodRatio (0.15..0.82), leafStart (0..0.75), flowerStart (0.12..0.90), sproutColor ("#rrggbb"), fromStage (0..5), toStage (0..5) }.',
+        },
+        loop: { type: 'boolean' },
+        pingPong: { type: 'boolean' },
+        speed: { type: 'number', minimum: 0.25, maximum: 4 },
+        probeSamples: { type: 'integer', minimum: 3, maximum: 33, description: 'Number of timeline samples for probe telemetry (default 9 when action="probe").' },
+        probeStages: { type: 'boolean', description: 'Include 6-stage farm lifecycle telemetry (heights, radii, ripeness, wither at stages 0..5).' },
+        harvestFruits: {
+          type: 'array',
+          items: { oneOf: [{ type: 'integer' }, { type: 'string' }] },
+          description: 'Optional list of farm crop fruits to harvest/hide in viewport (e.g. [0, 1] or ["Fruit_01", "Bone_Fruit_02"]).',
+        },
+        restoreFruits: {
+          type: 'array',
+          items: { oneOf: [{ type: 'integer' }, { type: 'string' }] },
+          description: 'Optional list of harvested farm crop fruits to restore onto the plant.',
+        },
+        harvestAllFruits: { type: 'boolean', description: 'Harvest/hide all fruits on the active farm crop.' },
+        resetHarvestFruits: { type: 'boolean', description: 'Restore all fruits on the active farm crop.' },
+      },
+    },
+  },
+  {
+    name: 'tree_export_glb',
+    description: 'Export the active Tree Studio 3D plant or farm crop to disk in GLB (.glb), UE5 FBX 7.4 (.fbx or .zip with textures), or Split glTF (.zip). Farm crops automatically include separable per-fruit harvest child bones (Root -> Bone_Fruit_01..0N) in merged mode, separable Crop_Body + Fruit_01..0N sub-meshes in separate mode, and standalone origin-centered picked fruit export via stageExportMode="picked-fruit".',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        outputPath: { type: 'string', description: 'Optional absolute output path (.glb, .fbx, or .zip). Defaults to <dataDir>/exports/<name>.<ext>.' },
+        exportFormat: { type: 'string', enum: ['glb', 'gltf-split', 'fbx'], default: 'glb', description: 'Target 3D format: "glb" (single embedded binary), "fbx" (UE5/Blender FBX 7.4 Binary + PNGs), or "gltf-split".' },
+        mode: { type: 'string', enum: ['merged', 'separate'], default: 'merged', description: '"merged" (1 mesh; crops still embed Root + Bone_Fruit_01..0N child bones for bone-based harvesting) or "separate" (crops export Crop_Body + independent Fruit_01..0N meshes).' },
         excludeDecorations: { type: 'boolean', default: false },
         bakeBarkMoss: { type: 'boolean', default: true },
         bakeBarkNormal: { type: 'boolean', default: false },
         exportWindUv: { type: 'boolean', default: true },
+        exportGrowthAnimation: { type: 'boolean', default: true, description: 'Bake plant growth / farm-stage animation as native Morph Targets / BlendShapes + bone skinning (ENABLED BY DEFAULT).' },
+        stageExportMode: {
+          type: 'string',
+          enum: ['multi-clip', 'transition', 'static-stage', 'stage-pack-zip', 'picked-fruit'],
+          description: 'Farm stage export mode: "multi-clip" (all 6 stage animations + Bone_Fruit_01..0N in 1 file; auto-default for crops), "transition" (fromStage -> toStage), "static-stage" (static mesh at staticStage), "picked-fruit" (standalone origin-centered y=0 ripe harvested fruit static item), or "stage-pack-zip".',
+        },
+        pickedFruitIndex: { type: 'integer', minimum: 0, description: 'Optional 0-based fruit index when stageExportMode="picked-fruit" (defaults to first ripe Stage-4 fruit).' },
+        keepPreviewHarvestState: { type: 'boolean', default: false, description: 'When true, omits fruits currently harvested/hidden via tree_growth_control from the exported plant.' },
+        staticStage: {
+          oneOf: [
+            { type: 'number', minimum: 0, maximum: 5 },
+            { type: 'string', enum: ['seed', 'sprout', 'seedling', 'flowering', 'fruiting', 'withered'] },
+          ],
+          description: 'Target stage when stageExportMode="static-stage".',
+        },
+        fromStage: {
+          oneOf: [
+            { type: 'number', minimum: 0, maximum: 5 },
+            { type: 'string', enum: ['seed', 'sprout', 'seedling', 'flowering', 'fruiting', 'withered'] },
+          ],
+          description: 'Start stage when stageExportMode="transition".',
+        },
+        toStage: {
+          oneOf: [
+            { type: 'number', minimum: 0, maximum: 5 },
+            { type: 'string', enum: ['seed', 'sprout', 'seedling', 'flowering', 'fruiting', 'withered'] },
+          ],
+          description: 'End stage when stageExportMode="transition".',
+        },
+        packStages: {
+          type: 'array',
+          items: { oneOf: [{ type: 'number' }, { type: 'string' }] },
+          description: 'Optional list of stages to include when stageExportMode="stage-pack-zip" (defaults to [1,2,3,4,5]).',
+        },
+        keyframesPerStage: { type: 'integer', minimum: 2, maximum: 8, default: 6, description: 'Pose samples per stage interval in "multi-clip" mode (default 6 -> 30 shared morph targets).' },
+        growthKeyframes: { type: 'integer', minimum: 4, maximum: 24, default: 12, description: 'Number of Morph Target shape keys (recommended: 8, 12, or 16).' },
+        growthAdaptiveKeyframes: { type: 'boolean', default: false, description: 'Sample slightly denser keyframe timestamps over the high-acceleration burst/overshoot window.' },
+        growthPreset: { type: 'string', enum: ['bouncy-build', 'magic-pop', 'botanical-unfold', 'spring-bloom', 'farm-stages'] },
+        growthParams: { type: 'object', description: 'Optional GrowthAnimSpec parameter overrides for the exported clip.' },
       },
     },
   },
@@ -254,14 +354,45 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: 'scene_growth_control',
+    description: 'Control, scrub, configure, or probe multi-plant Community Staggered Growth Animation in Scene Assembly Studio (coordinates trees, shrubs, flowers, vines, clay plants, and UE painted grass clusters while keeping static rocks/walls/ground untouched).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['inspect', 'open', 'close', 'play', 'pause', 'replay', 'seek', 'configure', 'probe'],
+          default: 'inspect',
+        },
+        progress: { type: 'number', minimum: 0, maximum: 1, description: 'Global scene growth progress [0..1].' },
+        staggerMode: { type: 'string', enum: ['radial-wave', 'eco-layers', 'random-pop', 'sync'], description: 'Community stagger wave order.' },
+        staggerSpread: { type: 'number', minimum: 0, maximum: 0.72, description: 'Stagger wave spread across the scene timeline (0..0.72).' },
+        includeGrass: { type: 'boolean', description: 'Animate painted grass brush clusters along with the community wave.' },
+        preset: { type: 'string', enum: ['bouncy-build', 'magic-pop', 'botanical-unfold', 'spring-bloom', 'farm-stages'] },
+        params: { type: 'object', description: 'Optional GrowthAnimSpec patch (duration, overshoot, cascade, uncurl, sproutTint, keepWood, sproutColor, etc.).' },
+        loop: { type: 'boolean' },
+        pingPong: { type: 'boolean' },
+        speed: { type: 'number', minimum: 0.25, maximum: 4 },
+        probeSamples: { type: 'integer', minimum: 3, maximum: 25, description: 'Number of global timeline samples for community probe telemetry.' },
+      },
+    },
+  },
+  {
     name: 'scene_export_glb',
-    description: 'Export the entire assembled Scene Assembly Studio 3D diorama directly to a .glb file on disk.',
+    description: 'Export the entire assembled Scene Assembly Studio 3D diorama directly to a .glb file on disk (bakes staggered community growth animation into a unified ScenePlantGrowth glTF 2.0 Morph Target clip BY DEFAULT).',
     inputSchema: {
       type: 'object',
       properties: {
         outputPath: { type: 'string', description: 'Optional absolute .glb path. Defaults to <dataDir>/exports/<scene>.glb.' },
         mode: { type: 'string', enum: ['merged', 'separate'], default: 'merged' },
         excludeDecorations: { type: 'boolean', default: false },
+        exportGrowthAnimation: { type: 'boolean', default: true, description: 'Bake staggered community growth animation (plants + painted grass) into glTF 2.0 Morph Targets (ENABLED BY DEFAULT).' },
+        growthKeyframes: { type: 'integer', minimum: 4, maximum: 24, default: 12 },
+        growthPreset: { type: 'string', enum: ['bouncy-build', 'magic-pop', 'botanical-unfold', 'spring-bloom', 'farm-stages'] },
+        growthParams: { type: 'object', description: 'Optional GrowthAnimSpec parameter overrides for the exported scene clip.' },
+        staggerMode: { type: 'string', enum: ['radial-wave', 'eco-layers', 'random-pop', 'sync'] },
+        staggerSpread: { type: 'number', minimum: 0, maximum: 0.72 },
+        includeGrass: { type: 'boolean' },
       },
     },
   },
@@ -358,13 +489,17 @@ export const MCP_TOOLS = [
   },
   {
     name: 'clay_export_glb',
-    description: 'Export the active Clay Studio 3D matte-clay asset (parametric preset, edited tree, or custom blueprint species) directly to a .glb file on disk.',
+    description: 'Export the active Clay Studio 3D matte-clay asset (parametric preset, edited tree, or custom blueprint species) directly to a .glb file on disk (bakes Q-bouncy glTF 2.0 Morph Target growth animation BY DEFAULT).',
     inputSchema: {
       type: 'object',
       properties: {
         outputPath: { type: 'string', description: 'Optional absolute .glb path. Defaults to <dataDir>/exports/<name>.glb.' },
         mode: { type: 'string', enum: ['merged', 'separate'], default: 'separate' },
         excludeDecorations: { type: 'boolean', default: false },
+        exportGrowthAnimation: { type: 'boolean', default: true, description: 'Bake Q-bouncy plant growth animation into glTF 2.0 Morph Targets + Root bone skinning (ENABLED BY DEFAULT).' },
+        growthKeyframes: { type: 'integer', minimum: 4, maximum: 24, default: 12 },
+        growthPreset: { type: 'string', enum: ['bouncy-build', 'magic-pop', 'botanical-unfold', 'spring-bloom'] },
+        growthParams: { type: 'object', description: 'Optional GrowthAnimSpec parameter overrides for the exported clay clip.' },
       },
     },
   },
@@ -387,7 +522,7 @@ export const MCP_TOOLS = [
 ]
 
 const ALLOWED_SCREENSHOT_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp'])
-const ALLOWED_GLB_EXTS = new Set(['.glb'])
+const ALLOWED_GLB_EXTS = new Set(['.glb', '.fbx', '.zip'])
 const ALLOWED_REF_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'])
 const VALID_REF_MODES = new Set(['off', 'pip', 'wipe', 'overlay', 'split'])
 
@@ -485,7 +620,18 @@ export async function executeMcpTool(name, args = {}, bridgeCall) {
         code: `(() => {
           const s = window.__studio;
           s.loadPreset(${JSON.stringify(args.presetId)}, ${args.seed === undefined ? 'undefined' : JSON.stringify(args.seed)});
-          return { name: s.spec.name, kind: s.spec.kind, seed: s.spec.seed, stats: s.stats };
+          const isCrop = s.spec && s.spec.kind === 'crop';
+          return {
+            name: s.spec.name,
+            kind: s.spec.kind,
+            seed: s.spec.seed,
+            stats: s.stats,
+            growthAnimation: {
+              enabledByDefault: true,
+              defaultPreset: isCrop ? 'farm-stages' : 'bouncy-build',
+              defaultExportMode: isCrop ? 'multi-clip' : 'continuous',
+            },
+          };
         })()`,
       })
     }
@@ -500,6 +646,8 @@ export async function executeMcpTool(name, args = {}, bridgeCall) {
             stats: s.stats,
             lighting: s.lighting,
             wind: s.wind,
+            growth: typeof s.getGrowthState === 'function' ? s.getGrowthState() : undefined,
+            ...(s.spec?.kind === 'crop' && typeof s.listHarvestFruits === 'function' ? { harvestFruits: s.listHarvestFruits() } : {}),
             customTextures: s.customTextureNames(),
           };
         })()`,
@@ -548,12 +696,32 @@ export async function executeMcpTool(name, args = {}, bridgeCall) {
       })
     }
 
+    case 'tree_growth_control': {
+      await ensureWorkbench(bridgeCall, 'broadleaf')
+      return await bridgeCall('eval', {
+        code: `(() => window.__studio.growthControl(${JSON.stringify(args || {})}))()`,
+      })
+    }
+
     case 'tree_export_glb': {
       if (args.outputPath !== undefined) {
         assertAllowedPathExt(args.outputPath, ALLOWED_GLB_EXTS, 'outputPath')
       }
       await ensureWorkbench(bridgeCall, 'broadleaf')
+      const hasGrowthOverride = Boolean(args.growthPreset || (args.growthParams && typeof args.growthParams === 'object'))
+      const growthSpec = hasGrowthOverride
+        ? {
+            ...(args.growthPreset ? { preset: args.growthPreset } : {}),
+            ...(args.growthParams && typeof args.growthParams === 'object' ? args.growthParams : {}),
+          }
+        : undefined
+      const wantRawFbx = typeof args.outputPath === 'string' && args.outputPath.trim().toLowerCase().endsWith('.fbx')
+      const wantAnim = (args.stageExportMode === 'static-stage' || args.stageExportMode === 'picked-fruit')
+        ? false
+        : (args.exportGrowthAnimation !== false)
       const opts = {
+        ...(args.exportFormat ? { exportFormat: args.exportFormat } : (wantRawFbx ? { exportFormat: 'fbx' } : {})),
+        ...(wantRawFbx ? { asRawFbx: true } : {}),
         mode: args.mode ?? 'merged',
         excludeDecorations: Boolean(args.excludeDecorations),
         bakeBarkMoss: args.bakeBarkMoss !== false,
@@ -561,15 +729,49 @@ export async function executeMcpTool(name, args = {}, bridgeCall) {
         bakeBarkNormal: args.bakeBarkNormal !== false,
         bakeGrassTexture: args.bakeGrassTexture !== false,
         exportWindUv: args.exportWindUv !== false,
+        ...(args.stageExportMode ? { stageExportMode: args.stageExportMode } : {}),
+        ...(typeof args.pickedFruitIndex === 'number' ? { pickedFruitIndex: args.pickedFruitIndex } : {}),
+        ...(args.keepPreviewHarvestState ? { keepPreviewHarvestState: true } : {}),
+        ...(args.staticStage !== undefined ? { staticStage: args.staticStage } : {}),
+        ...(args.fromStage !== undefined ? { fromStage: args.fromStage } : {}),
+        ...(args.toStage !== undefined ? { toStage: args.toStage } : {}),
+        ...(Array.isArray(args.packStages) ? { packStages: args.packStages } : {}),
+        ...(typeof args.keyframesPerStage === 'number' ? { keyframesPerStage: args.keyframesPerStage } : {}),
+        ...(wantAnim ? {
+          exportGrowthAnimation: true,
+          growthKeyframes: typeof args.growthKeyframes === 'number' ? args.growthKeyframes : 12,
+          growthAdaptiveKeyframes: Boolean(args.growthAdaptiveKeyframes),
+          ...(growthSpec ? { growthSpec } : {}),
+        } : {}),
       }
       const exported = await bridgeCall('eval', {
-        code: `(async () => await window.__studio.exportGlbBase64(${JSON.stringify(opts)}))()`,
+        code: `(async () => {
+          const s = window.__studio;
+          const baseOpts = ${JSON.stringify(opts)};
+          const isCrop = Boolean(s.spec && s.spec.kind === 'crop');
+          const finalOpts = (isCrop && baseOpts.exportGrowthAnimation && !baseOpts.stageExportMode)
+            ? {
+                ...baseOpts,
+                stageExportMode: 'multi-clip',
+                growthSpec: baseOpts.growthSpec || { preset: 'farm-stages' },
+              }
+            : baseOpts;
+          return await s.exportGlbBase64(finalOpts);
+        })()`,
       })
-      return await bridgeCall('writeExportFile', {
+      const writeRes = await bridgeCall('writeExportFile', {
         outputPath: args.outputPath,
         defaultFilename: exported.filename || 'vegetation.glb',
         base64: exported.base64,
       })
+      return {
+        ...writeRes,
+        ...(exported.animationCount !== undefined ? { animationCount: exported.animationCount } : {}),
+        ...(exported.animationNames !== undefined ? { animationNames: exported.animationNames } : {}),
+        ...(exported.boneNames !== undefined ? { boneNames: exported.boneNames } : {}),
+        ...(exported.harvestFruits !== undefined ? { harvestFruits: exported.harvestFruits } : {}),
+        ...(exported.files !== undefined ? { files: exported.files } : {}),
+      }
     }
 
     case 'texture_list': {
@@ -684,6 +886,7 @@ export async function executeMcpTool(name, args = {}, bridgeCall) {
             wind: sc.scene.wind,
             ground: sc.scene.ground,
             rvt: sc.rvt.get(),
+            growth: typeof sc.getGrowthState === 'function' ? sc.getGrowthState() : undefined,
             reference: sc.getReference(),
             stats: sc.stats(),
             items: sc.scene.items.map(i => ({
@@ -825,11 +1028,34 @@ export async function executeMcpTool(name, args = {}, bridgeCall) {
       })
     }
 
+    case 'scene_growth_control': {
+      await ensureWorkbench(bridgeCall, 'scene')
+      return await bridgeCall('eval', {
+        code: `(() => window.__sceneStudio.growthControl(${JSON.stringify(args || {})}))()`,
+      })
+    }
+
     case 'scene_export_glb': {
       if (args.outputPath !== undefined) {
         assertAllowedPathExt(args.outputPath, ALLOWED_GLB_EXTS, 'outputPath')
       }
       await ensureWorkbench(bridgeCall, 'scene')
+      const hasGrowthOverride = Boolean(args.growthPreset || (args.growthParams && typeof args.growthParams === 'object'))
+      const growthSpec = hasGrowthOverride
+        ? {
+            ...(args.growthPreset ? { preset: args.growthPreset } : {}),
+            ...(args.growthParams && typeof args.growthParams === 'object' ? args.growthParams : {}),
+          }
+        : undefined
+      const hasSceneCfgOverride = args.staggerMode !== undefined || args.staggerSpread !== undefined || args.includeGrass !== undefined
+      const sceneGrowthConfig = hasSceneCfgOverride
+        ? {
+            ...(args.staggerMode !== undefined ? { staggerMode: args.staggerMode } : {}),
+            ...(typeof args.staggerSpread === 'number' ? { staggerSpread: args.staggerSpread } : {}),
+            ...(typeof args.includeGrass === 'boolean' ? { includeGrass: args.includeGrass } : {}),
+          }
+        : undefined
+      const wantSceneAnim = args.exportGrowthAnimation !== false
       const opts = {
         mode: args.mode ?? 'merged',
         excludeDecorations: Boolean(args.excludeDecorations),
@@ -837,6 +1063,12 @@ export async function executeMcpTool(name, args = {}, bridgeCall) {
         bakeProceduralBark: args.bakeProceduralBark !== false,
         bakeBarkNormal: args.bakeBarkNormal !== false,
         bakeGrassTexture: args.bakeGrassTexture !== false,
+        ...(wantSceneAnim ? {
+          exportGrowthAnimation: true,
+          growthKeyframes: typeof args.growthKeyframes === 'number' ? args.growthKeyframes : 12,
+          ...(growthSpec ? { growthSpec } : {}),
+          ...(sceneGrowthConfig ? { sceneGrowthConfig } : {}),
+        } : {}),
       }
       const exported = await bridgeCall('eval', {
         code: `(async () => await window.__sceneStudio.exportGlbBase64(${JSON.stringify(opts)}))()`,
@@ -916,7 +1148,16 @@ export async function executeMcpTool(name, args = {}, bridgeCall) {
           if (a.lighting) c.setLighting(a.lighting);
           if (a.camera) c.setCamera(a.camera);
           if (a.view) c.setView(a.view);
-          return { spec: c.getSpec(), stats: c.stats(), inspection: c.getInspection() };
+          return {
+            spec: c.getSpec(),
+            stats: c.stats(),
+            inspection: c.getInspection(),
+            growthAnimation: {
+              enabledByDefault: true,
+              defaultPreset: 'bouncy-build',
+              defaultExportMode: 'continuous',
+            },
+          };
         })()`,
       })
     }
@@ -990,16 +1231,29 @@ export async function executeMcpTool(name, args = {}, bridgeCall) {
         assertAllowedPathExt(args.outputPath, ALLOWED_GLB_EXTS, 'outputPath')
       }
       await ensureWorkbench(bridgeCall, 'clay')
+      const wantClayAnim = args.exportGrowthAnimation !== false
+      const hasGrowthOverride = Boolean(args.growthPreset || (args.growthParams && typeof args.growthParams === 'object'))
+      const growthSpec = hasGrowthOverride
+        ? {
+            ...(args.growthPreset ? { preset: args.growthPreset } : {}),
+            ...(args.growthParams && typeof args.growthParams === 'object' ? args.growthParams : {}),
+          }
+        : undefined
       const opts = {
         mode: args.mode ?? 'separate',
         excludeDecorations: Boolean(args.excludeDecorations),
+        ...(wantClayAnim ? {
+          exportGrowthAnimation: true,
+          growthKeyframes: typeof args.growthKeyframes === 'number' ? args.growthKeyframes : 12,
+          ...(growthSpec ? { growthSpec } : {}),
+        } : {}),
       }
       const exported = await bridgeCall('eval', {
         code: `(async () => {
           const c = window.__clayStudio;
           const sp = c.getSpec();
           const base64 = await c.exportGlbBase64(${JSON.stringify(opts)});
-          const slug = (sp.mode === 'blueprint' && sp.blueprint?.name ? 'clay-' + sp.blueprint.name : sp.archetype) + '-s' + sp.seed;
+          const slug = (sp.mode === 'blueprint' && sp.blueprint?.name ? 'clay-' + sp.blueprint.name : sp.archetype) + '-s' + sp.seed + (${JSON.stringify(wantClayAnim)} ? '-growth' : '');
           return { filename: slug.replace(/[^\\w\\u4e00-\\u9fa5-]+/g, '-') + '.glb', base64 };
         })()`,
       })

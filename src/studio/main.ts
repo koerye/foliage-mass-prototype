@@ -2,10 +2,18 @@
 import './studio.css'
 import { Box3, Group, Matrix4, Mesh, Vector3, type Object3D, type Texture } from 'three'
 import { lightingPresets, Viewer, type Camera, type LightingPreset } from '../viewport'
-import { exportGlb } from '../export-glb'
+import {
+  exportFbxBundle, exportGlb, exportSplitGltfBundle, exportStagePackZipBundle,
+  type ExportGlbOptions, type GrowthExportBakedData,
+} from '../export-glb'
 import { buildTree, isOptimizeOnlyParam, isWoodOnlyParam, views, type BuildTreeOptions, type TreeAsset, type View } from '../tree/assemble'
 import { barkClayView } from '../tree/bark-material'
 import { CrownEnvelope, defaultHandles } from '../tree/envelope'
+import {
+  createPlantGrowthRig, defaultGrowthSpec, FARM_STAGES, growthPresetIds, listCropHarvestFruits,
+  parseGrowthSpec, resolveFarmStageIndex, updateCropHarvestFruits,
+  type GrowthAnimSpec, type GrowthPresetId, type PlantGrowthRig,
+} from '../tree/growth'
 import { buildSkeleton } from '../tree/skeleton'
 import { lodPresets, optimizeAt, solveForTriangleBudget } from '../tree/optimize'
 import { defaultOptimize, defaultVine, parseTreeSpec, presetIds, presets, presetSpec, type BranchEdit, type LeafNormalEditSpec, type PresetId, type TreeKind, type TreeSpec, type VinePathSpec } from '../tree/spec'
@@ -14,6 +22,7 @@ import { parseHostGlbArrayBuffer, type ImportedGlbHostResult } from '../tree/vin
 import { CrownEditor, type EditSubMode, type GizmoKind, type NormalTool } from './editor'
 import { bindEditToolsUi, editToolsHtml } from './editor-ui'
 import { bindGlbExportPopover } from './glb-export-ui'
+import { mountGrowthTimeline, type GrowthTimelineController } from './growth-ui'
 import { bindPanel, panelHtml, setPath } from './panel'
 import { createDefaultOverrideStore } from './default-overrides'
 import { mountPresetLibrary, type PresetLibraryTab, type ShowcaseOption } from './preset-library'
@@ -69,6 +78,7 @@ const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getEl
 const fmt = new Intl.NumberFormat('zh-CN')
 const lowIds: PresetId[] = ['shrub-round', 'shrub-spread', 'shrub-flower', 'conifer-shrub', 'grass-clump', 'grass-narrow', 'grass-dense', 'grass-tall', 'fern']
 const presetGroups: [string, PresetId[]][] = [
+  ['🌾 农场作物 · 5 套六阶段作物', presetIds.filter(id => presets[id].kind === 'crop')],
   ['风格化植物 · 16 套高精库', presetIds.filter(id => presets[id].kind === 'botanical')],
   ['阔叶树', presetIds.filter(id => presets[id].kind === 'broadleaf' && !lowIds.includes(id))],
   ['针叶树', presetIds.filter(id => presets[id].kind === 'conifer' && !lowIds.includes(id))],
@@ -131,7 +141,7 @@ byId('app').innerHTML = `
 </div>
 <section class="workspace">
   <section class="viewport panel" aria-label="三维工作区">
-    <header class="viewport-head"><h2 id="tree-title">树</h2><div style="display:flex;gap:8px;align-items:center"><button type="button" id="wind-toggle" aria-pressed="true" title="开关微风轻拂动画" style="font-size:12px;padding:4px 9px;border-radius:8px">🍃 微风</button><select id="lighting" title="预览氛围光预设" style="font-size:12px;padding:4px 8px;border-radius:8px;border:1px solid rgba(40,56,44,.16);background:rgba(255,255,255,.78)">
+    <header class="viewport-head"><h2 id="tree-title">树</h2><div style="display:flex;gap:8px;align-items:center"><button type="button" id="growth-toggle" class="ga-toggle-btn" aria-pressed="false" title="开启植物生长动画时间轴（弹性游戏/VFX 建造风格，支持 GLB Morph Targets 动画导出）">🌱 生长动画</button><button type="button" id="wind-toggle" aria-pressed="true" title="开关微风轻拂动画" style="font-size:12px;padding:4px 9px;border-radius:8px">🍃 微风</button><select id="lighting" title="预览氛围光预设" style="font-size:12px;padding:4px 8px;border-radius:8px;border:1px solid rgba(40,56,44,.16);background:rgba(255,255,255,.78)">
       ${Object.entries(lightingPresets).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('')}
     </select><div class="switcher" role="group" aria-label="显示模式">
       ${views.map(v => `<button data-view="${v}" aria-pressed="${v === 'final'}">${viewLabel[v]}</button>`).join('')}
@@ -270,17 +280,30 @@ if (bootOverride) {
   lastAppliedOverrideSnap = JSON.stringify(bootOverride)
 }
 const kindLabels: Record<TreeKind, string> = {
-  broadleaf: '阔叶树', conifer: '针叶树', palm: '棕榈树', bamboo: '竹子', lotus: '荷花', grass: '草丛', fern: '蕨类', flowerbed: '花丛模板', botanical: '风格化植物', underwater: '水底植物', vine: '攀爬藤蔓',
+  broadleaf: '阔叶树', conifer: '针叶树', palm: '棕榈树', bamboo: '竹子', lotus: '荷花', grass: '草丛', fern: '蕨类', flowerbed: '花丛模板', botanical: '风格化植物', underwater: '水底植物', vine: '攀爬藤蔓', crop: '农场作物',
 }
 let asset: TreeAsset | undefined
 let view: View = 'final'
 function defaultCameraForPlant(plant: TreeSpec): Camera {
-  if (plant.kind === 'botanical' || plant.kind === 'underwater' || plant.kind === 'vine') return 'angle'
+  if (plant.kind === 'botanical' || plant.kind === 'underwater' || plant.kind === 'vine' || plant.kind === 'crop') return 'angle'
   if (plant.kind !== 'lotus') return 'front'
   return plant.lotus.withStems ? 'angle' : 'top'
 }
 let camera = defaultCameraForPlant(spec)
 let lotusBounds: Box3 | undefined
+
+function frameStudioViewport() {
+  if (!viewer) return
+  const dockOpen = Boolean(growthUi?.isOpen())
+  if (dockOpen && !lotusBounds && frameHeight > 0) {
+    // Lift the 3D plant cleanly into the upper 70% of the canvas so the bottom floating timeline dock never occludes soil or sprouts!
+    viewer.shownHeight = frameHeight * 1.34
+    viewer.frame(camera, new Vector3(0, frameHeight * 0.30, 0))
+    return
+  }
+  if (frameHeight > 0) viewer.shownHeight = frameHeight
+  viewer.frame(camera, undefined, lotusBounds)
+}
 
 function syncCameraButtons() {
   for (const button of document.querySelectorAll<HTMLButtonElement>('[data-camera]')) {
@@ -588,6 +611,30 @@ function scheduleWoodBuild(final = true) {
   })
 }
 
+let growthRig: PlantGrowthRig | undefined
+let growthUi: GrowthTimelineController | undefined
+let growthShadowCounter = 0
+let resumeGrowthAfterExport: (() => void) | undefined
+
+function ensureGrowthRig(): PlantGrowthRig | undefined {
+  if (!asset) return undefined
+  if (!growthRig || growthRig.root !== asset.group) {
+    growthRig = createPlantGrowthRig(asset.group, { spec, skeleton: asset.skeleton })
+  }
+  return growthRig
+}
+
+function invalidateGrowthRig() {
+  growthRig = undefined
+  if (growthUi?.isOpen() && asset) {
+    const rig = ensureGrowthRig()
+    if (rig) {
+      rig.apply(growthUi.getProgress(), growthUi.getSpec())
+    }
+  }
+  growthUi?.syncHarvestFruits()
+}
+
 function rebuildWoodOnly(final = true) {
   woodPending = false
   woodPendingFinal = false
@@ -604,6 +651,7 @@ function rebuildWoodOnly(final = true) {
     const msEl = document.getElementById('stat-ms')
     if (msEl) msEl.textContent = fmt.format(asset.stats.ms)
     updateOptStatus(asset.stats.triangles, true)
+    invalidateGrowthRig()
     viewer.refreshShadows()
     if (final && presetLibrary?.isOpen() && !presetLibrary.isPreviewing()) {
       presetLibrary.refreshCapture(false)
@@ -638,6 +686,7 @@ function remeshOptimizeOnly(final = true): boolean {
     }
     if (spec.kind !== 'broadleaf') byId('stat-twigs').textContent = '—'
     updateOptStatus(asset.stats.triangles, !final)
+    invalidateGrowthRig()
     viewer.refreshShadows()
     if (final && presetLibrary?.isOpen() && !presetLibrary.isPreviewing()) {
       presetLibrary.refreshCapture(false)
@@ -688,7 +737,7 @@ function rebuild(reframe: boolean, final = true) {
     viewer.showModel(studioStageRoot, frameHeight, false)
     lotusBounds = spec.kind === 'lotus' || spec.kind === 'underwater' ? box : undefined
     if (reframe) {
-      viewer.frame(camera, undefined, lotusBounds)
+      frameStudioViewport()
       syncCameraButtons()
     }
     asset?.dispose()
@@ -699,11 +748,12 @@ function rebuild(reframe: boolean, final = true) {
       const el = document.getElementById('stat-' + key)
       if (el) el.textContent = fmt.format(value)
     }
-    byId('label-branches').textContent = spec.kind === 'flowerbed' || spec.kind === 'botanical' ? '茎/叶柄' : spec.kind === 'lotus' ? '荷茎' : spec.kind === 'bamboo' ? '竹竿/枝' : spec.kind === 'underwater' ? '主株/管枝' : spec.kind === 'vine' ? '藤蔓主茎' : '枝条'
+    byId('label-branches').textContent = spec.kind === 'flowerbed' || spec.kind === 'botanical' ? '茎/叶柄' : spec.kind === 'lotus' ? '荷茎' : spec.kind === 'bamboo' ? '竹竿/枝' : spec.kind === 'underwater' ? '主株/管枝' : spec.kind === 'vine' ? '藤蔓主茎' : spec.kind === 'crop' ? '主茎/果穗' : '枝条'
     byId('label-twigs').textContent = spec.kind === 'broadleaf' ? '细枝' : '—'
-    byId('label-leaves').textContent = ({ broadleaf: '叶片卡', conifer: '针叶片', palm: '棕榈叶', bamboo: '竹叶卡', lotus: '荷叶', grass: '草叶', fern: '蕨叶', flowerbed: '花朵', botanical: '独立叶片', underwater: '梢端/海草', vine: '藤叶' } as const)[spec.kind]
+    byId('label-leaves').textContent = ({ broadleaf: '叶片卡', conifer: '针叶片', palm: '棕榈叶', bamboo: '竹叶卡', lotus: '荷叶', grass: '草叶', fern: '蕨叶', flowerbed: '花朵', botanical: '独立叶片', underwater: '梢端/海草', vine: '藤叶', crop: '作物叶片' } as const)[spec.kind]
     if (spec.kind !== 'broadleaf') byId('stat-twigs').textContent = '—'
     updateOptStatus(asset.stats.triangles, !final)
+    invalidateGrowthRig()
     viewer.refreshShadows()
     editor?.refresh()
     editUi?.sync()
@@ -1104,6 +1154,7 @@ async function resetCurrentToFactoryPreset() {
 }
 
 function applySpec(next: TreeSpec, reframe = true) {
+  const prevKind = spec?.kind
   spec = next
   const presetSel = byId<HTMLSelectElement>('preset')
   const want = activeCustomId ? `custom:${activeCustomId}` : presetId
@@ -1115,6 +1166,13 @@ function applySpec(next: TreeSpec, reframe = true) {
   cachedAxis.key = ''
   editor?.refresh()
   rebuild(reframe)
+  if (growthUi) {
+    if (spec.kind === 'crop' && growthUi.getSpec().preset !== 'farm-stages') {
+      growthUi.setPreset('farm-stages', growthUi.isOpen())
+    } else if (prevKind === 'crop' && spec.kind !== 'crop' && !growthUi.isOpen() && growthUi.getSpec().preset === 'farm-stages') {
+      growthUi.setPreset('bouncy-build', false)
+    }
+  }
 }
 
 // ---- inspector events ------------------------------------------------------
@@ -1219,7 +1277,7 @@ for (const button of document.querySelectorAll<HTMLButtonElement>('[data-view]')
 }
 for (const button of document.querySelectorAll<HTMLButtonElement>('[data-camera]')) button.onclick = () => {
   camera = button.dataset.camera as Camera
-  viewer?.frame(camera, undefined, lotusBounds)
+  frameStudioViewport()
   syncCameraButtons()
 }
 byId<HTMLSelectElement>('lighting').onchange = e => {
@@ -1231,6 +1289,55 @@ windBtn.onclick = () => {
   userDirty = true
   const on = windBtn.getAttribute('aria-pressed') !== 'true'
   setWindState(on)
+}
+
+// ---- Plant Growth Animation Timeline Dock ---------------------------------
+const stageEl = document.querySelector<HTMLElement>('.viewport .stage')
+const growthToggleBtn = document.getElementById('growth-toggle') as HTMLButtonElement | null
+if (stageEl) {
+  growthUi = mountGrowthTimeline(stageEl, growthToggleBtn, {
+    onProgress: (p, gSpec, _sceneCfg, playing) => {
+      if (!asset) return
+      const rig = ensureGrowthRig()
+      if (!rig) return
+      rig.apply(p, gSpec)
+      // Throttle dynamic shadow map updates cleanly while playing; always refresh on pause/ends
+      growthShadowCounter++
+      if (!playing || p <= 0.005 || p >= 0.995 || growthShadowCounter % 3 === 0) {
+        viewer?.refreshShadows()
+      }
+    },
+    onOpenChange: opened => {
+      if (opened && editor?.enabled) {
+        editor.setEnabled(false)
+        editUi?.sync()
+      }
+      frameStudioViewport()
+    },
+    onRequestExportGlb: () => {
+      const pop = document.getElementById('glb-export-popover')
+      if (pop?.hidden) byId<HTMLButtonElement>('glb').click()
+      const cb = document.getElementById('glb-opt-growth') as HTMLInputElement | null
+      if (cb && !cb.checked && !cb.disabled) {
+        cb.checked = true
+        cb.dispatchEvent(new Event('change'))
+      }
+    },
+    getHarvestFruits: () => listCropHarvestFruits(asset?.group),
+    onToggleHarvestFruit: target => {
+      if (!asset) return []
+      const res = target === 'reset'
+        ? updateCropHarvestFruits(asset.group, { resetAll: true })
+        : target === 'all'
+          ? updateCropHarvestFruits(asset.group, { harvestAll: true })
+          : updateCropHarvestFruits(asset.group, { toggle: target })
+      viewer?.refreshShadows()
+      return res
+    },
+  }, { initialPreset: spec.kind === 'crop' ? 'farm-stages' : 'bouncy-build' })
+  viewer?.addRenderListener(() => {
+    growthUi?.tick(performance.now())
+  })
 }
 
 // ---- SpeedTree node & crown editing tools ----------------------------------
@@ -1437,11 +1544,87 @@ const getExportRoot = () => {
 bindGlbExportPopover({
   triggerButton: glb,
   getRoot: getExportRoot,
+  onBeforeExport: () => {
+    if (!resumeGrowthAfterExport) {
+      const savedHarvested = listCropHarvestFruits(asset?.group).filter(f => f.harvested).map(f => f.index)
+      if (savedHarvested.length > 0 && asset) {
+        updateCropHarvestFruits(asset.group, { resetAll: true })
+      }
+      const resumeTimeline = growthUi?.suspendForExport()
+      resumeGrowthAfterExport = () => {
+        resumeTimeline?.()
+        if (savedHarvested.length > 0 && asset) {
+          updateCropHarvestFruits(asset.group, { harvest: savedHarvested })
+          growthUi?.syncHarvestFruits()
+          viewer?.refreshShadows()
+        }
+      }
+    }
+  },
+  onAfterExport: () => {
+    if (resumeGrowthAfterExport) {
+      const fn = resumeGrowthAfterExport
+      resumeGrowthAfterExport = undefined
+      fn()
+    }
+  },
+  getGrowthExport: () => {
+    if (!asset || !growthUi) return undefined
+    const curAsset = asset
+    const curSpec = spec
+    const buildAssetGrowthBaked = (keyframes: number, gSpec: GrowthAnimSpec, expOpts?: ExportGlbOptions): GrowthExportBakedData | undefined => {
+      const rig = createPlantGrowthRig(curAsset.group, { spec: curSpec, skeleton: curAsset.skeleton })
+      const wantStageAnim = expOpts?.stageExportMode === 'multi-clip' || expOpts?.stageExportMode === 'transition'
+      if (wantStageAnim || gSpec.preset === 'farm-stages') {
+        const fromS = expOpts?.fromStage !== undefined ? resolveFarmStageIndex(expOpts.fromStage, 0) : (gSpec.fromStage ?? 0)
+        const toS = expOpts?.toStage !== undefined ? resolveFarmStageIndex(expOpts.toStage, 5) : (gSpec.toStage ?? 5)
+        const effMode: 'multi-clip' | 'transition' = expOpts?.stageExportMode === 'transition'
+          ? 'transition'
+          : expOpts?.stageExportMode === 'multi-clip'
+            ? 'multi-clip'
+            : (Math.abs(fromS) < 1e-4 && Math.abs(toS - 5) < 1e-4 ? 'multi-clip' : 'transition')
+        const sb = rig.bakeStageAnimations(gSpec, {
+          mode: effMode,
+          fromStage: fromS,
+          toStage: toS,
+          keyframesPerStage: expOpts?.keyframesPerStage,
+          keyframes: Math.max(5, keyframes + 1),
+        })
+        if (sb.meshDeltas.size === 0 || sb.targetNames.length === 0) return undefined
+        return {
+          meshDeltas: sb.meshDeltas,
+          targetNames: sb.targetNames,
+          duration: sb.duration,
+          clipName: sb.clipName,
+          clips: sb.clips,
+        }
+      }
+      const baked = rig.bakeMorphTargets(gSpec, keyframes, undefined, {
+        adaptiveKeyframes: Boolean(expOpts?.growthAdaptiveKeyframes),
+      })
+      if (baked.length === 0) return undefined
+      const meshDeltas = new Map<Mesh, Float32Array[]>()
+      for (const b of baked) meshDeltas.set(b.mesh, b.deltas)
+      return {
+        meshDeltas,
+        targetNames: baked[0].targetNames,
+        sampleFractions: baked[0].sampleFractions,
+        duration: gSpec.duration,
+        clipName: 'PlantGrowth',
+      }
+    }
+    return {
+      spec: growthUi.getSpec(),
+      active: growthUi.isOpen() || curSpec.kind === 'crop',
+      bakeProvider: (_root, keyframes, gSpec, expOpts) => buildAssetGrowthBaked(keyframes, gSpec, expOpts),
+    }
+  },
   exportBlob: opts => exportGlb(getExportRoot()!, opts),
   exportLodGlb: async (lodLevel, opts) => {
     const preset = lodPresets[lodLevel] ?? lodPresets[0]
     const lodSpec = { ...spec, optimize: optimizeAt(preset.level, spec.optimize.targetTriangles) }
     const clone = asset ? asset.buildLodClone(lodSpec) : buildStudioTree(lodSpec)
+    const lodOpts = opts.exportGrowthAnimation ? { ...opts, growthBakeProvider: undefined } : opts
     const displayHost = spec.kind === 'vine' && vineHostState.includeHostInExport
       ? resolveStudioVineBuildOpts(lodSpec).displayHost
       : undefined
@@ -1453,17 +1636,17 @@ bindGlbExportPopover({
         exportWrap.add(clone.group)
         exportWrap.add(displayHost)
         try {
-          return await exportGlb(exportWrap, opts)
+          return await exportGlb(exportWrap, lodOpts)
         } finally {
           studioStageRoot.add(displayHost)
         }
       }
-      return await exportGlb(clone.group, opts)
+      return await exportGlb(clone.group, lodOpts)
     } finally {
       clone.dispose()
     }
   },
-  getFilename: opts => `${fileName()}${opts.mode === 'merged' ? '-merged' : ''}.glb`,
+  getFilename: opts => `${fileName()}${opts.stageExportMode === 'picked-fruit' ? '-picked-fruit' : `${opts.mode === 'merged' ? '-merged' : ''}${opts.exportGrowthAnimation ? '-growth' : ''}`}.glb`,
   getLightingPreset: () => lighting,
   saveBlob: save,
   message,
@@ -2323,15 +2506,264 @@ Object.assign(window, {
   },
   snapshotCanvas: (opts?: { transparent?: boolean }) => captureStudioPng(Boolean(opts?.transparent)),
   snapshotTransparentCanvas: () => captureStudioPng(true),
-  exportGlbBase64: async (opts?: Parameters<NonNullable<typeof asset>['exportGlb']>[0]) => {
+  exportGlbBase64: async (opts?: Parameters<NonNullable<typeof asset>['exportGlb']>[0] & { asRawFbx?: boolean; keepPreviewHarvestState?: boolean }) => {
     const root = getExportRoot()
     if (!root) throw new Error('当前没有可导出的树木模型')
-    const blob = await exportGlb(root, opts)
-    const base64 = await blobToBase64(blob)
+    const savedHarvested = !opts?.keepPreviewHarvestState
+      ? listCropHarvestFruits(asset?.group).filter(f => f.harvested).map(f => f.index)
+      : []
+    if (savedHarvested.length > 0 && asset) {
+      updateCropHarvestFruits(asset.group, { resetAll: true })
+    }
+    const resume = growthUi?.suspendForExport()
+    try {
+      const isPickedFruit = opts?.stageExportMode === 'picked-fruit'
+      const wantGrowth = !isPickedFruit && Boolean(opts?.exportGrowthAnimation || opts?.stageExportMode === 'multi-clip' || opts?.stageExportMode === 'transition')
+      const mergedOpts: ExportGlbOptions | undefined = wantGrowth && !opts?.growthBakeProvider && asset
+        ? {
+            ...opts,
+            exportGrowthAnimation: true,
+            growthSpec: opts?.growthSpec ? parseGrowthSpec(opts.growthSpec) : growthUi?.getSpec(),
+            growthBakeProvider: (_r: Object3D, keyframes: number, gSpec: GrowthAnimSpec, expOpts?: ExportGlbOptions) => {
+              const rig = createPlantGrowthRig(asset!.group, { spec, skeleton: asset!.skeleton })
+              const isStaged = expOpts?.stageExportMode === 'multi-clip' || expOpts?.stageExportMode === 'transition' || gSpec.preset === 'farm-stages'
+              if (isStaged) {
+                const fromS = expOpts?.fromStage !== undefined ? resolveFarmStageIndex(expOpts.fromStage, 0) : (gSpec.fromStage ?? 0)
+                const toS = expOpts?.toStage !== undefined ? resolveFarmStageIndex(expOpts.toStage, 5) : (gSpec.toStage ?? 5)
+                const effMode: 'multi-clip' | 'transition' = expOpts?.stageExportMode === 'transition'
+                  ? 'transition'
+                  : expOpts?.stageExportMode === 'multi-clip'
+                    ? 'multi-clip'
+                    : (Math.abs(fromS) < 1e-4 && Math.abs(toS - 5) < 1e-4 ? 'multi-clip' : 'transition')
+                const sb = rig.bakeStageAnimations(gSpec, {
+                  mode: effMode,
+                  fromStage: fromS,
+                  toStage: toS,
+                  keyframesPerStage: expOpts?.keyframesPerStage,
+                  keyframes: Math.max(5, keyframes + 1),
+                })
+                if (sb.meshDeltas.size === 0 || sb.targetNames.length === 0) return undefined
+                return {
+                  meshDeltas: sb.meshDeltas,
+                  targetNames: sb.targetNames,
+                  duration: sb.duration,
+                  clipName: sb.clipName,
+                  clips: sb.clips,
+                }
+              }
+              const baked = rig.bakeMorphTargets(gSpec, keyframes, undefined, {
+                adaptiveKeyframes: Boolean(opts?.growthAdaptiveKeyframes),
+              })
+              if (baked.length === 0) return undefined
+              const meshDeltas = new Map<Mesh, Float32Array[]>()
+              for (const b of baked) meshDeltas.set(b.mesh, b.deltas)
+              return {
+                meshDeltas,
+                targetNames: baked[0].targetNames,
+                sampleFractions: baked[0].sampleFractions,
+                duration: gSpec.duration,
+                clipName: 'PlantGrowth',
+              }
+            },
+          }
+        : opts
+
+      const baseSlug = isPickedFruit
+        ? `${fileName()}-picked-fruit`
+        : `${fileName()}${opts?.mode === 'merged' ? '-merged' : ''}${wantGrowth ? '-growth' : ''}`
+      const harvestFruitsMeta = listCropHarvestFruits(asset?.group)
+
+      if (opts?.stageExportMode === 'stage-pack-zip') {
+        const pack = await exportStagePackZipBundle(root, fileName(), mergedOpts)
+        const zipBlob = pack.toZipBlob()
+        const base64 = await blobToBase64(zipBlob)
+        return {
+          base64,
+          bytes: zipBlob.size,
+          filename: pack.primaryFilename,
+          animationCount: pack.animationCount ?? 0,
+          animationNames: pack.animationNames ?? [],
+          files: pack.files.map(f => f.path),
+          ...(harvestFruitsMeta.length > 0 ? { harvestFruits: harvestFruitsMeta } : {}),
+        }
+      }
+
+      if (opts?.exportFormat === 'fbx' || opts?.exportFormat === 'gltf-split') {
+        const bundle = opts.exportFormat === 'fbx'
+          ? await exportFbxBundle(root, baseSlug, mergedOpts)
+          : await exportSplitGltfBundle(root, baseSlug, mergedOpts)
+        if (opts.exportFormat === 'fbx' && opts.asRawFbx) {
+          const fbxFile = bundle.files.find(f => f.path === bundle.primaryFilename) ?? bundle.files[0]
+          const fbxBlob = new Blob([fbxFile.data as unknown as BlobPart], { type: 'application/octet-stream' })
+          const base64 = await blobToBase64(fbxBlob)
+          return {
+            base64,
+            bytes: fbxBlob.size,
+            filename: bundle.primaryFilename,
+            animationCount: bundle.animationCount ?? 0,
+            animationNames: bundle.animationNames ?? [],
+            ...(bundle.boneNames ? { boneNames: bundle.boneNames } : {}),
+            ...(harvestFruitsMeta.length > 0 ? { harvestFruits: harvestFruitsMeta } : {}),
+            textureFiles: bundle.textureFiles,
+          }
+        }
+        const zipBlob = bundle.toZipBlob()
+        const base64 = await blobToBase64(zipBlob)
+        return {
+          base64,
+          bytes: zipBlob.size,
+          filename: `${baseSlug}-${opts.exportFormat === 'fbx' ? 'fbx-tex' : 'gltf-tex'}.zip`,
+          animationCount: bundle.animationCount ?? 0,
+          animationNames: bundle.animationNames ?? [],
+          ...(bundle.boneNames ? { boneNames: bundle.boneNames } : {}),
+          ...(harvestFruitsMeta.length > 0 ? { harvestFruits: harvestFruitsMeta } : {}),
+          files: bundle.files.map(f => f.path),
+        }
+      }
+
+      const blob = await exportGlb(root, mergedOpts)
+      const base64 = await blobToBase64(blob)
+      return {
+        base64,
+        bytes: blob.size,
+        filename: `${baseSlug}.glb`,
+        ...(wantGrowth && harvestFruitsMeta.length > 0 ? { boneNames: ['Root', ...harvestFruitsMeta.map(f => f.boneName)] } : {}),
+        ...(harvestFruitsMeta.length > 0 ? { harvestFruits: harvestFruitsMeta } : {}),
+      }
+    } finally {
+      resume?.()
+      if (savedHarvested.length > 0 && asset) {
+        updateCropHarvestFruits(asset.group, { harvest: savedHarvested })
+        growthUi?.syncHarvestFruits()
+        viewer?.refreshShadows()
+      }
+    }
+  },
+  openGrowth: (autoPlay = true) => { growthUi?.open(autoPlay) },
+  closeGrowth: () => { growthUi?.close() },
+  setGrowthProgress: (p: number) => {
+    if (growthUi && !growthUi.isOpen()) growthUi.open(false)
+    growthUi?.pause()
+    growthUi?.setProgress(p)
+  },
+  setGrowthPreset: (preset: GrowthPresetId, autoReplay = false) => {
+    if (growthUi && !growthUi.isOpen()) growthUi.open(false)
+    growthUi?.setPreset(preset, autoReplay)
+  },
+  getGrowthState: () => ({
+    open: growthUi?.isOpen() ?? false,
+    playing: growthUi?.isPlaying() ?? false,
+    progress: growthUi?.getProgress() ?? 1,
+    stage: growthUi?.getStage() ?? 4,
+    spec: growthUi?.getSpec(),
+    playback: growthUi?.getPlaybackOptions(),
+    rigMeshes: growthRig?.meshCount ?? 0,
+    ...(spec.kind === 'crop' ? { harvestFruits: listCropHarvestFruits(asset?.group) } : {}),
+  }),
+  listHarvestFruits: () => listCropHarvestFruits(asset?.group),
+  growthControl: (cmd?: {
+    action?: 'inspect' | 'open' | 'close' | 'play' | 'pause' | 'replay' | 'seek' | 'configure' | 'probe' | 'probe-stages'
+    progress?: number
+    stage?: number | string
+    fromStage?: number | string
+    toStage?: number | string
+    preset?: GrowthPresetId
+    params?: Partial<GrowthAnimSpec>
+    loop?: boolean
+    pingPong?: boolean
+    speed?: number
+    autoPlay?: boolean
+    probeSamples?: number
+    probeStages?: boolean
+    harvestFruits?: (number | string)[]
+    restoreFruits?: (number | string)[]
+    harvestAllFruits?: boolean
+    resetHarvestFruits?: boolean
+  }) => {
+    const c = cmd ?? {}
+    const act = c.action ?? 'inspect'
+    if (
+      asset && (
+        Array.isArray(c.harvestFruits)
+        || Array.isArray(c.restoreFruits)
+        || Boolean(c.harvestAllFruits)
+        || Boolean(c.resetHarvestFruits)
+      )
+    ) {
+      updateCropHarvestFruits(asset.group, {
+        harvest: c.harvestFruits,
+        restore: c.restoreFruits,
+        harvestAll: Boolean(c.harvestAllFruits),
+        resetAll: Boolean(c.resetHarvestFruits),
+      })
+      growthUi?.syncHarvestFruits()
+      viewer?.refreshShadows()
+    }
+    if (growthUi) {
+      if (c.preset) {
+        growthUi.setPreset(c.preset, false)
+      }
+      if (c.fromStage !== undefined || c.toStage !== undefined) {
+        const cur = growthUi.getSpec()
+        growthUi.setStageRange(
+          c.fromStage ?? cur.fromStage ?? 0,
+          c.toStage ?? cur.toStage ?? 5,
+          false,
+        )
+      }
+      if (c.params && typeof c.params === 'object') {
+        growthUi.setSpecPatch(c.params)
+      }
+      if (c.loop !== undefined || c.pingPong !== undefined || c.speed !== undefined) {
+        growthUi.setPlaybackOptions({ loop: c.loop, pingPong: c.pingPong, speed: c.speed })
+      }
+      if (act === 'open') {
+        growthUi.open(c.autoPlay ?? (typeof c.progress !== 'number' && c.stage === undefined))
+      } else if (act === 'close') {
+        growthUi.close()
+      } else if (act === 'replay') {
+        growthUi.replay()
+      } else if (act === 'play') {
+        growthUi.play(false)
+      } else if (act === 'pause') {
+        growthUi.pause()
+      } else if (act === 'seek') {
+        if (c.stage !== undefined) {
+          growthUi.setStage(c.stage)
+        } else {
+          if (!growthUi.isOpen()) growthUi.open(false)
+          growthUi.pause()
+          growthUi.setProgress(typeof c.progress === 'number' ? c.progress : growthUi.getProgress())
+        }
+      }
+      if (c.stage !== undefined && act !== 'seek' && act !== 'close') {
+        growthUi.setStage(c.stage)
+      } else if (typeof c.progress === 'number' && act !== 'seek' && act !== 'close') {
+        if (!growthUi.isOpen()) growthUi.open(false)
+        if (act !== 'play' && act !== 'replay') growthUi.pause()
+        growthUi.setProgress(c.progress)
+      }
+    }
+    const rig = ensureGrowthRig()
+    const activeSpec = growthUi?.getSpec() ?? parseGrowthSpec({ ...(c.preset ? { preset: c.preset } : {}), ...(c.params ?? {}) }) ?? defaultGrowthSpec()
+    const wantProbe = act === 'probe' || typeof c.probeSamples === 'number'
+    const probe = wantProbe && rig ? rig.probe(activeSpec, c.probeSamples ?? 9) : undefined
+    const wantStageProbe = act === 'probe-stages' || Boolean(c.probeStages) || (act === 'probe' && activeSpec.preset === 'farm-stages')
+    const stageProbe = wantStageProbe && rig ? rig.probeStages(activeSpec) : undefined
+    const harvestFruits = spec.kind === 'crop' ? listCropHarvestFruits(asset?.group) : undefined
     return {
-      base64,
-      bytes: blob.size,
-      filename: `${fileName()}${opts?.mode === 'merged' ? '-merged' : ''}.glb`,
+      open: growthUi?.isOpen() ?? false,
+      playing: growthUi?.isPlaying() ?? false,
+      progress: growthUi?.getProgress() ?? 1,
+      stage: growthUi?.getStage() ?? 4,
+      stages: FARM_STAGES.map(s => ({ index: s.index, id: s.id, label: s.label, enLabel: s.enLabel, clipSlug: s.clipSlug })),
+      spec: activeSpec,
+      playback: growthUi?.getPlaybackOptions() ?? { loop: true, pingPong: false, speed: 1 },
+      rigMeshes: rig?.meshCount ?? 0,
+      presets: [...growthPresetIds],
+      ...(harvestFruits ? { harvestFruits } : {}),
+      ...(probe ? { probe } : {}),
+      ...(stageProbe ? { stageProbe } : {}),
     }
   },
   textureDataUrl: (slot: AllTextureSlot) => (registry.get(slot).image as HTMLCanvasElement).toDataURL('image/png'),

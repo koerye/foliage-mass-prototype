@@ -8,6 +8,7 @@ import {
 } from 'three'
 import { clamp, rng, seedFor } from '../shape'
 import type { CrownEnvelope } from './envelope'
+import type { WoodBranchTimingNode, WoodGrowthSpan } from './growth'
 import type { TreeSpec } from './spec'
 
 const UP = new Vector3(0, 1, 0)
@@ -49,6 +50,7 @@ interface CulmNode {
   pos: Vector3
   radius: number
   t: number
+  ringU: number
 }
 
 interface FanHub {
@@ -110,7 +112,10 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
 
   const culmCount = Math.max(1, Math.min(7, Math.round(B.culmCount)))
   const baseSegments = Math.max(3, Math.min(18, Math.round(B.segments)))
-  const culms: { nodes: CulmNode[]; hScale: number; rScale: number }[] = []
+  const culms: { branchId: number; nodes: CulmNode[]; hScale: number; rScale: number }[] = []
+  const woodGrowthSpans: WoodGrowthSpan[] = []
+  const woodBranches: WoodBranchTimingNode[] = []
+  let nextBranchId = 0
   let branchCount = 0
 
   // Sweep a slender segmented green bamboo side twig (with subtle mid-branch node ring)
@@ -122,7 +127,11 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
     baseCol: Color,
     tipCol: Color,
     nodeCol: Color,
-  ) => {
+    parentBranchId: number,
+    parentSocket: number,
+    level: number,
+    length: number,
+  ): number => {
     const start = woodPos.length / 3
     const { normals, binormals } = transportFrames(pts)
     const c = new Color()
@@ -158,6 +167,26 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
     for (let j = 0; j < segs; j++) {
       woodIdx.push(lastRow + j, lastRow + (j + 1) % segs, tipCenter)
     }
+    const end = woodPos.length / 3
+    const branchId = nextBranchId++
+    woodGrowthSpans.push({
+      kind: 'branch',
+      branchId,
+      startVert: start,
+      endVert: end,
+      pts: pts.map(p => [p.x, Math.max(0, p.y), p.z] as [number, number, number]),
+      rings: nPts,
+      cols: segs,
+    })
+    woodBranches.push({
+      id: branchId,
+      role: level <= 1 ? 'primary' : 'secondary',
+      level,
+      parentId: parentBranchId,
+      socket: MathUtils.clamp(parentSocket, 0, 1),
+      length,
+    })
+    return branchId
   }
 
   // 1. Build segmented bamboo culms with hero + tight slender companion hierarchy
@@ -266,7 +295,12 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
     }
 
     const curve = new CatmullRomCurve3(jointPts, false, 'centripetal')
-    const nodes = jointPts.map((pos, i) => ({ pos, radius: jointRadii[i], t: jointTs[i] }))
+    const nodes = jointPts.map((pos, i) => ({
+      pos,
+      radius: jointRadii[i],
+      t: jointTs[i],
+      ringU: i / Math.max(1, segCount),
+    }))
     const ringPts: Vector3[] = []
     const ringRadii: number[] = []
     const ringColors: Color[] = []
@@ -439,7 +473,26 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
       }
     }
 
-    culms.push({ nodes, hScale, rScale })
+    const culmEnd = woodPos.length / 3
+    const culmBranchId = nextBranchId++
+    woodGrowthSpans.push({
+      kind: 'branch',
+      branchId: culmBranchId,
+      startVert: culmStart,
+      endVert: culmEnd,
+      pts: ringPts.map((p, idx) => [p.x, idx === 0 ? 0 : Math.max(0, p.y), p.z] as [number, number, number]),
+      rings: ringPts.length,
+      cols: culmSegs,
+    })
+    woodBranches.push({
+      id: culmBranchId,
+      role: 'trunk',
+      level: 0,
+      length: H,
+      startDelay: cIdx === 0 ? 0 : Math.min(0.26, cIdx * 0.085),
+    })
+
+    culms.push({ branchId: culmBranchId, nodes, hScale, rScale })
   }
 
   // 2. Leaf geometry buffers
@@ -605,6 +658,7 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
   // 3. Grow segmented side branches & collect structured palmate fan hubs
   function growBranch(
     hubs: FanHub[],
+    culmBranchId: number,
     node: CulmNode,
     azimuth: number,
     length: number,
@@ -628,7 +682,7 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
     ]
     const branch = new CatmullRomCurve3(branchPoints)
     const branchRadius = Math.min(length * .026, Math.max(.007, node.radius * (isCrownShoot ? .17 : .21)))
-    pushTwigTube(
+    const sideBranchId = pushTwigTube(
       branch.getPoints(ringDetail === 2 ? 7 : 4),
       branchRadius,
       branchRadius * .22,
@@ -636,6 +690,10 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
       branchBaseColor,
       branchTipColor,
       nodeLipColor,
+      culmBranchId,
+      isCrownShoot ? 1.0 : node.ringU,
+      1,
+      length,
     )
     branchCount++
 
@@ -708,7 +766,19 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
       ]
       const twig = new CatmullRomCurve3(twigPoints)
       if (!opt.cullHiddenWood) {
-        pushTwigTube(twig.getPoints(4), branchRadius * .50, branchRadius * .16, 4, branchBaseColor, branchTipColor, nodeLipColor)
+        pushTwigTube(
+          twig.getPoints(4),
+          branchRadius * .50,
+          branchRadius * .16,
+          4,
+          branchBaseColor,
+          branchTipColor,
+          nodeLipColor,
+          sideBranchId,
+          Math.min(.90, station),
+          2,
+          reach,
+        )
         branchCount++
       }
       const subTip = twig.getPoint(1)
@@ -728,7 +798,7 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
   }
 
   for (const [culmIndex, culmEntry] of culms.entries()) {
-    const { nodes: culmNodes, hScale } = culmEntry
+    const { branchId: culmBranchId, nodes: culmNodes, hScale } = culmEntry
     const isPrimary = culmIndex === 0
     const branchRandom = rng(seedFor(spec.seed, 5601 + culmIndex))
     const leafRandom = rng(seedFor(spec.seed, 5901 + culmIndex))
@@ -760,7 +830,7 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
       const divisions = isPrimary ? (local > .2 ? 2 : 1) : 1
       const fanScale = MathUtils.lerp(.78, 1.06, bell)
 
-      growBranch(hubs, node, azimuth, length, rise, light, .72 + local * .18, divisions, fanScale, branchRandom)
+      growBranch(hubs, culmBranchId, node, azimuth, length, rise, light, .72 + local * .18, divisions, fanScale, branchRandom)
 
       // Upper & mid-upper hero nodes sprout a graceful secondary counter-branch for full 360° volume
       const addCounter = isPrimary && (local >= .35 || i === nodes.length - 1)
@@ -770,6 +840,7 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
         const counterRise = counterLen * (.50 + branchRandom() * .20)
         growBranch(
           hubs,
+          culmBranchId,
           node,
           counterAz,
           counterLen,
@@ -793,6 +864,7 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
         const rise = len * (.68 + branchRandom() * .22)
         growBranch(
           hubs,
+          culmBranchId,
           apex,
           az,
           len,
@@ -821,7 +893,7 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
     } else if (!B.hollowTop) {
       const apex = culmNodes[culmNodes.length - 1]
       const len = branchReach * sizeScale * .32
-      growBranch(hubs, apex, basePhase + .25, len, len * .72, .68, .86, 1, .84, branchRandom, true)
+      growBranch(hubs, culmBranchId, apex, basePhase + .25, len, len * .72, .68, .86, 1, .84, branchRandom, true)
     }
 
     // Distribute requested leafCount budget cleanly across all palmate fan hubs
@@ -848,6 +920,8 @@ export function buildBamboo(spec: TreeSpec, env: CrownEnvelope, sprayTexture = f
   culmsGeometry.computeVertexNormals()
   culmsGeometry.computeBoundingBox()
   culmsGeometry.computeBoundingSphere()
+  culmsGeometry.userData.woodGrowthSpans = woodGrowthSpans
+  culmsGeometry.userData.woodBranches = woodBranches
 
   const leavesGeometry = new BufferGeometry()
   leavesGeometry.setAttribute('position', new Float32BufferAttribute(leafPos, 3))

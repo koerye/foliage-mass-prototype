@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { startAppServer } from '../electron/app-server.mjs'
 import { resolveElectronExecutable as resolveDevElectron, resolveViteCommand, waitForUrl } from '../electron/dev-runner.mjs'
 import { resolveElectronExecutable as resolveMcpElectron } from '../mcp/server.mjs'
-import { executeMcpTool, MCP_TOOLS } from '../mcp/tools.mjs'
+import { executeMcpTool, MCP_SERVER_INSTRUCTIONS, MCP_TOOLS } from '../mcp/tools.mjs'
 import { lightingPresets, Viewer } from '../src/viewport'
 
 vi.mock('electron', () => ({
@@ -636,5 +636,172 @@ describe('Electron Dual-Mode Server & MCP Protocol', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
+  })
+
+  it('registers & dispatches Agent growth MCP tools (tree_growth_control, scene_growth_control, animated GLB exports)', async () => {
+    const toolNames = MCP_TOOLS.map(t => t.name)
+    expect(toolNames).toContain('tree_growth_control')
+    expect(toolNames).toContain('scene_growth_control')
+
+    const treeExportTool = MCP_TOOLS.find(t => t.name === 'tree_export_glb')
+    const sceneExportTool = MCP_TOOLS.find(t => t.name === 'scene_export_glb')
+    expect(treeExportTool?.inputSchema.properties.exportGrowthAnimation.type).toBe('boolean')
+    expect(treeExportTool?.inputSchema.properties.growthKeyframes.type).toBe('integer')
+    expect(sceneExportTool?.inputSchema.properties.exportGrowthAnimation.type).toBe('boolean')
+    expect(sceneExportTool?.inputSchema.properties.staggerMode.enum).toEqual(['radial-wave', 'eco-layers', 'random-pop', 'sync'])
+
+    let currentWorkbench = 'broadleaf'
+    const lastExportOpts = {}
+    const mockWin = {
+      __studio: {
+        growthControl: vi.fn(cmd => ({
+          open: cmd.action !== 'close',
+          progress: cmd.progress ?? 0.42,
+          preset: cmd.preset ?? 'bouncy-build',
+          probe: cmd.action === 'probe' ? { invariants: { nanCount: 0, restMaxResidual: 0 } } : undefined,
+        })),
+        exportGlbBase64: vi.fn(async opts => {
+          lastExportOpts.tree = opts
+          return { filename: 'sakura-merged-growth.glb', base64: 'Z2xi', bytes: 3 }
+        }),
+      },
+      __sceneStudio: {
+        growthControl: vi.fn(cmd => ({
+          open: true,
+          staggerMode: cmd.staggerMode ?? 'radial-wave',
+          plantCount: 5,
+          probe: cmd.action === 'probe' ? { invariants: { nanCount: 0, restMaxResidual: 0 } } : undefined,
+        })),
+        exportGlbBase64: vi.fn(async opts => {
+          lastExportOpts.scene = opts
+          return { filename: 'meadow-merged-growth.glb', base64: 'Z2xi', bytes: 3 }
+        }),
+      },
+    }
+
+    const bridgeCall = async (action, params) => {
+      if (action === 'status') return { workbench: currentWorkbench }
+      if (action === 'switch') { currentWorkbench = params.workbench; return { workbench: currentWorkbench } }
+      if (action === 'writeExportFile') return { savedPath: params.outputPath || params.defaultFilename, bytes: 3 }
+      if (action === 'eval') {
+        const fn = new Function('window', `return ${params.code}`)
+        return await fn(mockWin)
+      }
+      throw new Error(`Unexpected action: ${action}`)
+    }
+
+    const treeProbe = await executeMcpTool('tree_growth_control', {
+      action: 'probe',
+      preset: 'magic-pop',
+      params: { overshoot: 0.45 },
+      probeSamples: 11,
+    }, bridgeCall)
+    expect(treeProbe.probe.invariants.nanCount).toBe(0)
+    expect(mockWin.__studio.growthControl).toHaveBeenCalledWith({
+      action: 'probe',
+      preset: 'magic-pop',
+      params: { overshoot: 0.45 },
+      probeSamples: 11,
+    })
+
+    const treeExp = await executeMcpTool('tree_export_glb', {
+      exportGrowthAnimation: true,
+      growthKeyframes: 16,
+      growthAdaptiveKeyframes: true,
+      growthPreset: 'spring-bloom',
+      growthParams: { duration: 2.4 },
+    }, bridgeCall)
+    expect(treeExp.savedPath).toBe('sakura-merged-growth.glb')
+    expect(lastExportOpts.tree.exportGrowthAnimation).toBe(true)
+    expect(lastExportOpts.tree.growthKeyframes).toBe(16)
+    expect(lastExportOpts.tree.growthAdaptiveKeyframes).toBe(true)
+    expect(lastExportOpts.tree.growthSpec).toEqual({ preset: 'spring-bloom', duration: 2.4 })
+
+    const sceneProbe = await executeMcpTool('scene_growth_control', {
+      action: 'probe',
+      staggerMode: 'eco-layers',
+      staggerSpread: 0.52,
+      includeGrass: true,
+    }, bridgeCall)
+    expect(currentWorkbench).toBe('scene')
+    expect(sceneProbe.staggerMode).toBe('eco-layers')
+    expect(sceneProbe.probe.invariants.restMaxResidual).toBe(0)
+
+    const sceneExp = await executeMcpTool('scene_export_glb', {
+      exportGrowthAnimation: true,
+      growthKeyframes: 12,
+      staggerMode: 'radial-wave',
+      staggerSpread: 0.48,
+      includeGrass: false,
+    }, bridgeCall)
+    expect(sceneExp.savedPath).toBe('meadow-merged-growth.glb')
+    expect(lastExportOpts.scene.exportGrowthAnimation).toBe(true)
+    expect(lastExportOpts.scene.sceneGrowthConfig).toEqual({
+      staggerMode: 'radial-wave',
+      staggerSpread: 0.48,
+      includeGrass: false,
+    })
+
+    // Farm stage seek & UE5 multi-clip FBX export via MCP
+    await executeMcpTool('tree_growth_control', {
+      action: 'seek',
+      stage: 'flowering',
+      probeStages: true,
+    }, bridgeCall)
+    expect(mockWin.__studio.growthControl).toHaveBeenCalledWith({
+      action: 'seek',
+      stage: 'flowering',
+      probeStages: true,
+    })
+
+    await executeMcpTool('tree_export_glb', {
+      exportFormat: 'fbx',
+      stageExportMode: 'multi-clip',
+      growthPreset: 'farm-stages',
+    }, bridgeCall)
+    expect(lastExportOpts.tree.exportFormat).toBe('fbx')
+    expect(lastExportOpts.tree.stageExportMode).toBe('multi-clip')
+    expect(lastExportOpts.tree.exportGrowthAnimation).toBe(true)
+
+    // Mandatory Default Growth Animation Rule (Gate G6):
+    // 1) MCP handshake instructions explicitly mandate growth animation on all trees & crops
+    expect(MCP_SERVER_INSTRUCTIONS).toContain('G6 MANDATORY GROWTH ANIMATION ON ALL TREES & CROPS')
+    const clayExportTool = MCP_TOOLS.find(t => t.name === 'clay_export_glb')
+    expect(treeExportTool?.inputSchema.properties.exportGrowthAnimation.default).toBe(true)
+    expect(sceneExportTool?.inputSchema.properties.exportGrowthAnimation.default).toBe(true)
+    expect(clayExportTool?.inputSchema.properties.exportGrowthAnimation.default).toBe(true)
+
+    // 2) Calling tree_export_glb / scene_export_glb / clay_export_glb with ZERO growth args exports growth animation by default!
+    mockWin.__studio.spec = { name: '樱花树', kind: 'broadleaf', seed: 101 }
+    await executeMcpTool('tree_export_glb', {}, bridgeCall)
+    expect(lastExportOpts.tree.exportGrowthAnimation).toBe(true)
+    expect(lastExportOpts.tree.stageExportMode).toBeUndefined()
+
+    // 3) When active plant is a Farm Crop (kind === 'crop'), zero-arg tree_export_glb auto-promotes to 6-clip 'multi-clip' + 'farm-stages'!
+    mockWin.__studio.spec = { name: '番茄', kind: 'crop', seed: 202 }
+    await executeMcpTool('tree_export_glb', {}, bridgeCall)
+    expect(lastExportOpts.tree.exportGrowthAnimation).toBe(true)
+    expect(lastExportOpts.tree.stageExportMode).toBe('multi-clip')
+    expect(lastExportOpts.tree.growthSpec).toEqual({ preset: 'farm-stages' })
+
+    // 4) Explicit opt-out (exportGrowthAnimation: false or stageExportMode: 'static-stage') is still respected
+    await executeMcpTool('tree_export_glb', { exportGrowthAnimation: false }, bridgeCall)
+    expect(lastExportOpts.tree.exportGrowthAnimation).toBeUndefined()
+
+    // 5) Zero-arg scene_export_glb and clay_export_glb also bake growth animation by default
+    await executeMcpTool('scene_export_glb', {}, bridgeCall)
+    expect(lastExportOpts.scene.exportGrowthAnimation).toBe(true)
+
+    mockWin.__clayStudio = {
+      getSpec: () => ({ mode: 'preset', archetype: 'clay-oak', seed: 77 }),
+      exportGlbBase64: vi.fn(async opts => {
+        lastExportOpts.clay = opts
+        return 'Z2xi'
+      }),
+    }
+    const clayExp = await executeMcpTool('clay_export_glb', {}, bridgeCall)
+    expect(lastExportOpts.clay.exportGrowthAnimation).toBe(true)
+    expect(lastExportOpts.clay.growthKeyframes).toBe(12)
+    expect(clayExp.savedPath).toContain('-growth.glb')
   })
 })

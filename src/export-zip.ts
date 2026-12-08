@@ -130,7 +130,7 @@ export async function textureToPngBytes(tex: Texture): Promise<Uint8Array | unde
       if (ctx) {
         if ('data' in img && img.data && (img.data instanceof Uint8Array || img.data instanceof Uint8ClampedArray)) {
           const idata = ctx.createImageData(w, h)
-          if (tex.flipY === false) {
+          if (tex.flipY === false && !tex.userData?.gltfTopDown) {
             // Flip rows if raw DataTexture is stored bottom-up
             for (let y = 0; y < h; y++) {
               const srcRow = (h - 1 - y) * w * 4

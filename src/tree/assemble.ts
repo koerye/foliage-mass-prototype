@@ -10,10 +10,12 @@ import { makeBarkMaterial, makePetalMaterial, makeStemMaterial } from './bark-ma
 import { buildBamboo } from './bamboo'
 import { buildBotanicalPlant } from './botanical-plants'
 import { getBotanicalTexture } from './botanical-textures'
+import { buildCropPlant } from './crop'
 import { buildFlowerBed } from './flowerbed'
 import { buildAmbientPetals, buildFlowers, sitesFromGeometry, sitesFromLeafCards, type FoliageSite } from './flowers'
 import { buildFronds } from './fronds'
 import { buildGround } from './ground'
+import type { TwigGrowthSpan } from './growth'
 import { applyLeafEditsToGeometry, hasLeafEdits } from './leaf-edits'
 import { applyCustomLeafNormals, isCustomNormalActive } from './leaf-normals'
 import { buildLotus } from './lotus'
@@ -26,7 +28,7 @@ import { getUnderwaterBaseTextures, getUnderwaterCoralTextures, getUnderwaterKel
 import { buildVine } from './vine'
 import { buildHostMeshIndexFromObject, buildVinePreviewHost, type HostMeshIndex } from './vine-host'
 import { getVineTexture } from './vine-textures'
-import { defaultVine } from './spec'
+import { defaultCrop, defaultVine } from './spec'
 import { buildWishingAccents } from './wishing-accents'
 import { buildWood } from './wood'
 import { getBarkHeightField, woodSculptLodParams } from './wood-sculpt'
@@ -131,18 +133,28 @@ function cloneStaticSubtree(node: Object3D, cloneDisposables: { dispose(): void 
 
 function buildTwigs(twigs: Twig[], barkColor?: string) {
   const batch = new Batch()
+  const twigSpans: TwigGrowthSpan[] = []
   const color = barkColor && barkColor.toLowerCase() !== '#5b4636'
     ? new Color(barkColor).lerp(new Color('#c8beb8'), .12)
     : new Color('#6b5842')
   for (const twig of twigs) {
     const frames = twig.curve.computeFrenetFrames(2, false)
     const center = (t: number) => twig.curve.getPoint(t)
+    const p0 = center(0), p1 = center(0.5), p2 = center(1)
+    const startVert = batch.position.length / 3
     batch.shell(3, 4, (t, a) => {
       const i = Math.round(t * 2)
       const radius = twig.radius * (1 - t * .75)
       return [center(t).addScaledVector(frames.normals[i], Math.cos(a) * radius)
         .addScaledVector(frames.binormals[i], Math.sin(a) * radius), color, .5]
     }, center)
+    const endVert = batch.position.length / 3
+    twigSpans.push({
+      startVert,
+      endVert,
+      parentBranchId: twig.parentId,
+      pts: [[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z], [p2.x, p2.y, p2.z]],
+    })
   }
   const geometry = batch.finish()
   geometry.deleteAttribute('shadeWeight')
@@ -158,6 +170,7 @@ function buildTwigs(twigs: Twig[], barkColor?: string) {
     geometry.setAttribute('uv', new BufferAttribute(uvs, 2))
     geometry.setAttribute('barkMetric', new BufferAttribute(met, 1))
   }
+  geometry.userData.twigGrowthSpans = twigSpans
   return geometry
 }
 
@@ -240,6 +253,7 @@ export function buildTree(
   const group = new Group()
   group.name = 'Vegetation Studio / ' + spec.name + ' / ' + spec.seed
   group.userData.spec = spec
+  group.userData.skeleton = skeleton
   const opt = spec.optimize
   const ground = spec.kind === 'grass' || spec.kind === 'fern'
   const flowerbed = spec.kind === 'flowerbed'
@@ -249,6 +263,7 @@ export function buildTree(
   const botanical = spec.kind === 'botanical'
   const underwater = spec.kind === 'underwater'
   const vine = spec.kind === 'vine'
+  const crop = spec.kind === 'crop'
   const hasExternalHost = Boolean(options.hostIndex || options.hostObject)
   let cachedVineHostIndex: HostMeshIndex | undefined = options.hostIndex
   let cachedVineHostKey: string | undefined
@@ -322,7 +337,7 @@ export function buildTree(
     : undefined
 
   const buildWoodGeometryFor = (s: TreeSpec): BufferGeometry | undefined => {
-    if (ground || flowerbed || bamboo || lotus || botanical || underwater || vine) return undefined
+    if (ground || flowerbed || bamboo || lotus || botanical || underwater || vine || crop) return undefined
     const geo = palm
       ? buildPalmWood(skeleton.trunk, s)
       : buildWood(skeleton.branches, s.trunk, s.seed, {
@@ -417,6 +432,10 @@ export function buildTree(
   let vineLeafMat: MeshStandardMaterial | undefined
   let vineFlowerMesh: Mesh | undefined
   let vineFlowerMat: MeshStandardMaterial | undefined
+  let cropMesh: Mesh | undefined
+  let cropMat: MeshStandardMaterial | undefined
+  let cropSoilMesh: Mesh | undefined
+  let cropSoilMat: MeshStandardMaterial | undefined
   let coniferFrondMesh: Mesh | undefined
   let coniferFrondMat: MeshStandardMaterial | undefined
   let flowerOverlayMesh: Mesh | undefined
@@ -865,6 +884,44 @@ export function buildTree(
       stats.flowers = vineRes.flowerCount
       stats.triangles += meshTriCount(vineRes.flowerGeometry)
     }
+  } else if (crop) {
+    const cropRes = buildCropPlant(spec.crop ?? defaultCrop, spec.seed, opt)
+    cropMat = trackMat(cropRes.material)
+    cropRes.soilMaterial?.dispose()
+    cropMesh = new Mesh(cropRes.cropGeometry, cropMat)
+    cropMesh.name = 'Crop_Body'
+    cropMesh.userData.role = 'foliage'
+    cropMesh.userData.harvestBoneIndex = 0
+    cropMesh.userData.noReceiveShadow = true
+    meshes.push(cropMesh)
+    for (const fp of cropRes.fruitParts) {
+      const fMesh = new Mesh(fp.geometry, cropMat)
+      fMesh.name = fp.info.meshName
+      fMesh.position.set(fp.info.pivot[0], fp.info.pivot[1], fp.info.pivot[2])
+      fMesh.userData.role = 'fruit'
+      fMesh.userData.harvestBoneIndex = fp.info.index + 1
+      fMesh.userData.harvestBoneName = fp.info.boneName
+      fMesh.userData.cropFruitIndex = fp.info.index
+      fMesh.userData.cropFruitId = fp.info.id
+      fMesh.userData.attachmentPivot = fp.info.pivot
+      fMesh.userData.fruitCenter = fp.info.center
+      fMesh.userData.fruitRadius = fp.info.radius
+      fMesh.userData.ripeAtStage4 = fp.info.ripeAtStage4
+      fMesh.userData.noReceiveShadow = true
+      meshes.push(fMesh)
+    }
+    group.userData.cropHarvestFruits = cropRes.rigData.harvestFruits ?? []
+    if (cropRes.soilGeometry) {
+      cropSoilMesh = new Mesh(cropRes.soilGeometry, cropMat)
+      cropSoilMesh.name = 'Crop soil mound'
+      cropSoilMesh.userData.role = 'foliage'
+      cropSoilMesh.userData.harvestBoneIndex = 0
+      meshes.push(cropSoilMesh)
+    }
+    stats.branches = cropRes.rigData.axes.length
+    stats.leaves = cropRes.leafCount
+    stats.flowers = cropRes.flowerCount + cropRes.fruitCount
+    stats.triangles += cropRes.triangles
   } else if (ground) {
     const { geometry, blades } = buildGround(spec, env)
     const modeledBlade = spec.kind === 'grass' && spec.ground.mode !== 'card'
@@ -945,7 +1002,7 @@ export function buildTree(
     stats.triangles += meshTriCount(pt.geometry)
   }
   // Optional stylized ancient wishing-tree decorative accents (mossy boulders, flat-folded silk ribbons, wooden plaques, golden sparkles)
-  if (sh.accent === 'wishing' && !ground && !flowerbed && !lotus && !botanical && !underwater && !vine) {
+  if (sh.accent === 'wishing' && !ground && !flowerbed && !lotus && !botanical && !underwater && !vine && !crop) {
     const acc = buildWishingAccents(skeleton, spec.seed, spec.accents)
     accentGroup = acc.group
     accentTriangles = acc.triangles
@@ -1000,6 +1057,11 @@ export function buildTree(
         const curV = currentSpec.vine ?? defaultVine
         const nextV = nextSpec.vine ?? defaultVine
         if (nextV.hostKind !== curV.hostKind || nextV.hostSeed !== curV.hostSeed) return false
+      }
+      if (nextSpec.kind === 'crop') {
+        const curC = currentSpec.crop ?? defaultCrop
+        const nextC = nextSpec.crop ?? defaultCrop
+        if (nextC.species !== curC.species || nextC.soilMound !== curC.soilMound) return false
       }
       if (nextSpec.kind !== 'broadleaf' && hasLeafEdits(nextSpec.leafEdits)) return false
       if (spec.kind === 'broadleaf' && (!leafPlacementCache || nextSpec.leaves.cardType !== currentSpec.leaves.cardType)) {
@@ -1322,6 +1384,29 @@ export function buildTree(
           vineFlowerMesh = undefined
           stats.flowers = 0
         }
+      } else if (crop && cropMesh && cropMat) {
+        const cropRes = buildCropPlant(nextSpec.crop ?? defaultCrop, nextSpec.seed, nextOpt)
+        cropMat.map = cropRes.material.map
+        cropMat.needsUpdate = true
+        cropRes.material.dispose()
+        cropRes.soilMaterial?.dispose()
+        swapMeshGeometry(cropMesh, cropRes.cropGeometry)
+        if (cropRes.soilGeometry) {
+          if (cropSoilMesh) {
+            swapMeshGeometry(cropSoilMesh, cropRes.soilGeometry)
+          } else {
+            const sm = new Mesh(cropRes.soilGeometry, cropMat)
+            sm.name = 'Crop soil mound'
+            sm.userData.role = 'foliage'
+            cropSoilMesh = addMeshToLive(sm)
+          }
+        } else if (cropSoilMesh) {
+          removeMeshFromLive(cropSoilMesh)
+          cropSoilMesh = undefined
+        }
+        stats.branches = cropRes.rigData.axes.length
+        stats.leaves = cropRes.leafCount
+        stats.flowers = cropRes.flowerCount + cropRes.fruitCount
       } else if (ground && groundMesh) {
         const { geometry, blades } = buildGround(nextSpec, env)
         if (nextCustomNormal) applyCustomLeafNormals(geometry, env, nextSpec.normalEdit!, nextSpec.seed)
@@ -1424,7 +1509,7 @@ export function buildTree(
       }
 
       let cloneBarkMat: Material = currentBark
-      if (!shareMaterials && !ground && !flowerbed && !bamboo && !lotus && !palm && !botanical && !underwater && !vine && nextSpec.trunk.sculpt && nextSpec.trunk.sculpt.intensity > 0) {
+      if (!shareMaterials && !ground && !flowerbed && !bamboo && !lotus && !palm && !botanical && !underwater && !vine && !crop && nextSpec.trunk.sculpt && nextSpec.trunk.sculpt.intensity > 0) {
         const freshBark = buildBarkFor(nextSpec, textures)
         cloneDisposables.push(freshBark)
         cloneBarkMat = freshBark
@@ -1623,6 +1708,34 @@ export function buildTree(
         cloneStats.branches = vineRes.strandCount + vineRes.tendrilCount
         cloneStats.leaves = vineRes.leafCount
         cloneStats.flowers = vineRes.flowerCount
+      } else if (crop && cropMat) {
+        const cropRes = buildCropPlant(nextSpec.crop ?? defaultCrop, nextSpec.seed, nextOpt)
+        cropRes.soilMaterial?.dispose()
+        const cMat = shareMaterials ? (cropRes.material.dispose(), cropMat) : (cloneDisposables.push(cropRes.material), cropRes.material)
+        const cm = addCloneMesh(cropRes.cropGeometry, cMat, 'Crop_Body', 'foliage')
+        cm.userData.harvestBoneIndex = 0
+        cm.userData.noReceiveShadow = true
+        for (const fp of cropRes.fruitParts) {
+          const fm = addCloneMesh(fp.geometry, cMat, fp.info.meshName, 'fruit')
+          fm.position.set(fp.info.pivot[0], fp.info.pivot[1], fp.info.pivot[2])
+          fm.userData.harvestBoneIndex = fp.info.index + 1
+          fm.userData.harvestBoneName = fp.info.boneName
+          fm.userData.cropFruitIndex = fp.info.index
+          fm.userData.cropFruitId = fp.info.id
+          fm.userData.attachmentPivot = fp.info.pivot
+          fm.userData.fruitCenter = fp.info.center
+          fm.userData.fruitRadius = fp.info.radius
+          fm.userData.ripeAtStage4 = fp.info.ripeAtStage4
+          fm.userData.noReceiveShadow = true
+        }
+        cloneGroup.userData.cropHarvestFruits = cropRes.rigData.harvestFruits ?? []
+        if (cropRes.soilGeometry) {
+          const sm = addCloneMesh(cropRes.soilGeometry, cMat, 'Crop soil mound', 'foliage')
+          sm.userData.harvestBoneIndex = 0
+        }
+        cloneStats.branches = cropRes.rigData.axes.length
+        cloneStats.leaves = cropRes.leafCount
+        cloneStats.flowers = cropRes.flowerCount + cropRes.fruitCount
       } else if (ground && groundMat) {
         const { geometry, blades } = buildGround(nextSpec, env)
         if (nextCustomNormal) applyCustomLeafNormals(geometry, env, nextSpec.normalEdit!, nextSpec.seed)
@@ -1928,10 +2041,12 @@ export function buildTree(
         if (m.geometry && !disposedGeos.has(m.geometry)) {
           disposedGeos.add(m.geometry)
           m.geometry.dispose()
+          m.geometry.userData = {}
         }
       }
       if (currentWoodGeometry && !disposedGeos.has(currentWoodGeometry)) {
         currentWoodGeometry.dispose()
+        currentWoodGeometry.userData = {}
       }
       currentBark.dispose()
       for (const mat of ownedMaterials) mat.dispose()

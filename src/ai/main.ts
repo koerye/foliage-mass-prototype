@@ -10,6 +10,7 @@ import { lightingPresets, Viewer, type Camera, type LightingPreset } from '../vi
 import { exportGlb } from '../export-glb'
 import { isOptimizeOnlyParam, isWoodOnlyParam, views, type View } from '../tree/assemble'
 import { CrownEnvelope, defaultHandles } from '../tree/envelope'
+import { defaultGrowthSpecForAsset } from '../tree/growth'
 import { lodPresets, optimizeAt, solveForTriangleBudget } from '../tree/optimize'
 import { buildSkeleton } from '../tree/skeleton'
 import {
@@ -52,7 +53,7 @@ const cameras: Record<Camera, string> = { front: '正面', angle: '45°', side: 
 const viewLabel: Record<View, string> = { final: '成品', skeleton: '枝干骨架', crown: '树冠' }
 const kindNames: Record<TreeKind, string> = {
   broadleaf: '阔叶树 / 观花树', conifer: '针叶树', palm: '棕榈树', bamboo: '竹子', lotus: '荷花',
-  grass: '草丛', fern: '蕨类', flowerbed: '花丛模板', botanical: '风格化植物', underwater: '水底植物', vine: '攀爬藤蔓',
+  grass: '草丛', fern: '蕨类', flowerbed: '花丛模板', botanical: '风格化植物', underwater: '水底植物', vine: '攀爬藤蔓', crop: '农场作物',
 }
 const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const fmt = new Intl.NumberFormat('zh-CN')
@@ -1963,6 +1964,13 @@ const glb = byId<HTMLButtonElement>('glb')
 bindGlbExportPopover({
   triggerButton: glb,
   getRoot: () => sceneAsset?.group,
+  getGrowthExport: () => {
+    if (!sceneAsset || !sceneSpec.parts.some(p => p.enabled)) return undefined
+    return {
+      spec: defaultGrowthSpecForAsset(sceneAsset.group),
+      active: true,
+    }
+  },
   exportBlob: opts => sceneAsset!.exportGlb(opts),
   exportLodGlb: async (lodLevel, opts) => {
     const preset = lodPresets[lodLevel] ?? lodPresets[0]
@@ -1999,7 +2007,7 @@ bindGlbExportPopover({
       for (const d of disposables) d.dispose()
     }
   },
-  getFilename: opts => `${fileName()}${opts.mode === 'merged' ? '-merged' : ''}.glb`,
+  getFilename: opts => `${fileName()}${opts.mode === 'merged' ? '-merged' : ''}${opts.exportGrowthAnimation ? '-growth' : ''}.glb`,
   getLightingPreset: () => lighting,
   saveBlob: save,
   message,

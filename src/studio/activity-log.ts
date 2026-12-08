@@ -104,6 +104,9 @@ export interface GlbBinaryDiagnostic {
   textureCount: number
   imageCount: number
   bufferViewCount: number
+  animationCount: number
+  skinCount: number
+  morphTargetCount: number
   extensionsUsed: string[]
   extensionsRequired: string[]
   materials: GlbMaterialDiagnostic[]
@@ -243,6 +246,9 @@ export function inspectGlbBinary(bytes: ArrayBuffer): GlbBinaryDiagnostic {
     textureCount: 0,
     imageCount: 0,
     bufferViewCount: 0,
+    animationCount: 0,
+    skinCount: 0,
+    morphTargetCount: 0,
     extensionsUsed: [],
     extensionsRequired: [],
     materials: [],
@@ -367,6 +373,19 @@ export function inspectGlbBinary(bytes: ArrayBuffer): GlbBinaryDiagnostic {
     }
   })
 
+  const rawAnims = Array.isArray(doc.animations) ? doc.animations : []
+  const rawSkins = Array.isArray(doc.skins) ? doc.skins : []
+  let morphTargetCount = 0
+  for (const m of meshes as Record<string, unknown>[]) {
+    if (Array.isArray(m?.weights)) {
+      morphTargetCount = Math.max(morphTargetCount, m.weights.length)
+    } else if (Array.isArray(m?.primitives)) {
+      for (const p of m.primitives as Record<string, unknown>[]) {
+        if (Array.isArray(p?.targets)) morphTargetCount = Math.max(morphTargetCount, p.targets.length)
+      }
+    }
+  }
+
   return {
     valid: declaredLen <= bytes.byteLength,
     version,
@@ -378,6 +397,9 @@ export function inspectGlbBinary(bytes: ArrayBuffer): GlbBinaryDiagnostic {
     textureCount: rawTextures.length,
     imageCount: images.length,
     bufferViewCount: rawBufferViews.length,
+    animationCount: rawAnims.length,
+    skinCount: rawSkins.length,
+    morphTargetCount,
     extensionsUsed: Array.isArray(doc.extensionsUsed) ? doc.extensionsUsed.map(String) : [],
     extensionsRequired: Array.isArray(doc.extensionsRequired) ? doc.extensionsRequired.map(String) : [],
     materials,

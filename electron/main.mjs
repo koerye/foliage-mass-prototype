@@ -72,7 +72,7 @@ function resolveMcpServerEntry() {
 }
 
 export const ALLOWED_SCREENSHOT_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp'])
-export const ALLOWED_EXPORT_EXTS = new Set(['.glb', '.json', '.png', '.jpg', '.jpeg', '.webp'])
+export const ALLOWED_EXPORT_EXTS = new Set(['.glb', '.gltf', '.fbx', '.zip', '.json', '.png', '.jpg', '.jpeg', '.webp'])
 
 export function validateOutputPath(outputPath, allowedExts) {
   const raw = String(outputPath || '').trim()

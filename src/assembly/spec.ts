@@ -315,6 +315,7 @@ export function inferCategoryFromTree(spec: TreeSpec): AssemblyCategory {
   if (spec.kind === 'grass' || spec.kind === 'fern') return 'grass'
   if (spec.kind === 'lotus' || spec.kind === 'underwater') return 'aquatic'
   if (spec.kind === 'vine') return 'vine'
+  if (spec.kind === 'crop') return 'shrub'
   if (spec.kind === 'flowerbed') return 'flower'
   if (spec.kind === 'bamboo') return 'tree'
   if (spec.kind === 'broadleaf') {

@@ -3,6 +3,7 @@
 import { BufferAttribute, BufferGeometry, Color, Float32BufferAttribute, MathUtils, Vector3 } from 'three'
 import { rng, seedFor } from '../shape'
 import type { CrownEnvelope } from './envelope'
+import type { WoodGrowthSpan } from './growth'
 import { radiusAt, type Branch } from './skeleton'
 import type { TreeSpec } from './spec'
 
@@ -120,6 +121,17 @@ export function buildPalmWood(trunk: Branch, spec: TreeSpec) {
   const lastRow = (totalRings - 1) * segs
   for (let j = 0; j < segs; j++) index.push(capIdx, lastRow + j, lastRow + (j + 1) % segs)
 
+  const woodSpans: WoodGrowthSpan[] = [{
+    kind: 'branch',
+    branchId: trunk.id,
+    startVert: 0,
+    endVert: position.length / 3,
+    pts: pts.map(p => [p.x, p.y, p.z] as [number, number, number]),
+    ts: pts.map((_, ri) => ri / (totalRings - 1)),
+    cols: segs,
+    rings: totalRings,
+  }]
+
   // optional stylized coconut cluster tucked neatly under the frond crown
   const cocoCount = Math.min(6, Math.max(0, Math.round(P.coconuts)))
   if (cocoCount > 0 && detail >= .32) {
@@ -155,6 +167,13 @@ export function buildPalmWood(trunk: Branch, spec: TreeSpec) {
           index.push(a0, a0 + uSegs, b0 + uSegs, a0, b0 + uSegs, b0)
         }
       }
+      woodSpans.push({
+        kind: 'fruit',
+        startVert: start,
+        endVert: position.length / 3,
+        center: [center.x, center.y, center.z],
+        index: k,
+      })
     }
   }
 
@@ -162,6 +181,7 @@ export function buildPalmWood(trunk: Branch, spec: TreeSpec) {
   geometry.setAttribute('position', new Float32BufferAttribute(position, 3))
   geometry.setAttribute('color', new Float32BufferAttribute(color, 3))
   geometry.setIndex(index)
+  geometry.userData.woodGrowthSpans = woodSpans
   geometry.computeVertexNormals()
   geometry.computeBoundingBox()
   return geometry

@@ -29,8 +29,8 @@ function memoryStorage(): StorageLike {
 }
 
 describe('Ecological Taxonomy & Classification (M2)', () => {
-  it('classifies all 60 built-in presets exhaustively and matches inferTreeEcoCategory with and without hint', () => {
-    expect(presetIds).toHaveLength(60)
+  it('classifies all 69 built-in presets exhaustively and matches inferTreeEcoCategory with and without hint', () => {
+    expect(presetIds).toHaveLength(69)
     expect(ecologicalCategories).toEqual(['forest', 'terrestrial', 'aquatic', 'vine'])
     expect(assemblyEcoFilters).toEqual(['all', 'forest', 'terrestrial', 'aquatic', 'vine', 'rock'])
 
@@ -54,16 +54,18 @@ describe('Ecological Taxonomy & Classification (M2)', () => {
 
     expect(counts).toEqual({
       forest: 18,
-      terrestrial: 27,
+      terrestrial: 36,
       aquatic: 12,
       vine: 3,
     })
 
-    // Forward-safe checks for underwater & vine kinds
+    // Forward-safe checks for underwater, vine & farm crop kinds
     const mockUnderwater = { ...presetSpec('lotus-stemmed'), kind: 'underwater' } as unknown as TreeSpec
     const mockVine = presetSpec('vine-lush-ivy')
+    const mockCrop = presetSpec('crop-tomato')
     expect(inferTreeEcoCategory(mockUnderwater)).toBe('aquatic')
     expect(inferTreeEcoCategory(mockVine)).toBe('vine')
+    expect(inferTreeEcoCategory(mockCrop)).toBe('terrestrial')
     expect(getEcoFilterLabel('all')).toBe('全部')
     expect(getEcoFilterIcon('aquatic')).toBe(ecologicalMeta.aquatic.icon)
   })
@@ -241,7 +243,7 @@ describe('Ecological Taxonomy & Classification (M2)', () => {
     }
 
     const treeRes = await executeMcpTool('tree_list_presets', {}, runWith(mockWindowWithHelpers))
-    expect(treeRes.builtIn).toHaveLength(60)
+    expect(treeRes.builtIn).toHaveLength(69)
     expect(treeRes.builtIn.find((x: { id: string }) => x.id === 'lotus-stemmed')?.ecoCategory).toBe('aquatic')
     expect(treeRes.builtIn.find((x: { id: string }) => x.id === 'vine-lush-ivy')?.ecoCategory).toBe('vine')
     expect(treeRes.saved[0]).toMatchObject({ id: 'tree-1', name: '我的荷花', ecoCategory: 'aquatic' })

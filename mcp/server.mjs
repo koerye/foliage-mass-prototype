@@ -165,15 +165,33 @@ async function launchDesktopApp() {
     const headless = process.env.VEG_HEADLESS === '1'
     const headlessFlag = headless ? ['--headless'] : []
     const env = { ...process.env, VEG_MCP_TOKEN_FILE: tokenFile }
+    delete env.ELECTRON_RUN_AS_NODE
 
-    // 1. Prefer explicit exe, else packaged win-unpacked exe beside repo, else dev Electron binary
+    // 1. Prefer explicit VEG_APP_EXE; otherwise prefer dev Electron + fresh `dist/` when `dist/broadleaf.html`
+    //    is newer than `release/win-unpacked/Vegetation Studio.exe` so MCP tools always run the latest repo build!
+    const distEntry = path.join(PROJECT_ROOT, 'dist', 'broadleaf.html')
+    const mainEntryPath = path.join(PROJECT_ROOT, 'electron', 'main.mjs')
+    const devElectronAvailable = resolveElectronExecutable(PROJECT_ROOT)
     const exeCandidates = process.env.VEG_FORCE_DEV === '1' ? [] : [
       process.env.VEG_APP_EXE,
       path.join(PROJECT_ROOT, 'release', 'win-unpacked', 'Vegetation Studio.exe'),
       path.resolve(__dirname, '..', '..', 'Vegetation Studio.exe'),
     ].filter(Boolean)
 
-    const foundExe = exeCandidates.find(p => fs.existsSync(p))
+    let foundExe = exeCandidates.find(p => fs.existsSync(p))
+    if (
+      foundExe &&
+      !process.env.VEG_APP_EXE &&
+      devElectronAvailable &&
+      fs.existsSync(distEntry) &&
+      fs.existsSync(mainEntryPath)
+    ) {
+      try {
+        if (fs.statSync(distEntry).mtimeMs > fs.statSync(foundExe).mtimeMs) {
+          foundExe = undefined
+        }
+      } catch {}
+    }
     let child
     if (foundExe) {
       child = spawn(foundExe, ['--token-file', tokenFile, ...headlessFlag], {

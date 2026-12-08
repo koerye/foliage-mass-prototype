@@ -25,8 +25,16 @@ export {
   woodSculptStyleIds, woodSculptStyleMeta,
   type BarkUvMode, type TrunkSculptSpec, type WoodSculptStyleId,
 } from './wood-sculpt'
+import {
+  cropSpeciesIds, defaultCrop, FARM_STAGES, farmStageIds, resolveFarmStageIndex,
+  type CropSpec, type CropSpecies, type FarmStageId, type FarmStageMeta,
+} from './crop'
+export {
+  cropSpeciesIds, defaultCrop, FARM_STAGES, farmStageIds, resolveFarmStageIndex,
+  type CropSpec, type CropSpecies, type FarmStageId, type FarmStageMeta,
+}
 
-export const treeKinds = ['broadleaf', 'conifer', 'palm', 'bamboo', 'lotus', 'grass', 'fern', 'flowerbed', 'botanical', 'underwater', 'vine'] as const
+export const treeKinds = ['broadleaf', 'conifer', 'palm', 'bamboo', 'lotus', 'grass', 'fern', 'flowerbed', 'botanical', 'underwater', 'vine', 'crop'] as const
 export type TreeKind = typeof treeKinds[number]
 export const bambooStyles = ['realistic', 'chibi'] as const
 export type BambooStyle = typeof bambooStyles[number]
@@ -506,6 +514,7 @@ export interface TreeSpec {
   botanical?: BotanicalSpec
   underwater?: UnderwaterSpec
   vine?: VineSpec
+  crop?: CropSpec
   shading: ShadingSpec
   accents?: WishingAccentsSpec
   normalEdit?: LeafNormalEditSpec
@@ -1505,13 +1514,130 @@ export const presets = {
       hostKind: 'tree', hostSeed: 5103,
     },
   },
-} as const satisfies Record<string, Partial<Omit<TreeSpec, 'branches' | 'leaves' | 'fronds' | 'ground' | 'palm' | 'bamboo' | 'lotus' | 'flowers' | 'flowerbed' | 'botanical' | 'underwater' | 'vine' | 'shading' | 'accents'>> & { branches?: Partial<BranchSpec>; leaves?: Partial<LeafParams>; fronds?: Partial<FrondSpec>; ground?: Partial<GroundSpec>; palm?: Partial<PalmSpec>; bamboo?: Partial<BambooSpec>; lotus?: Partial<LotusSpec>; flowers?: Partial<FlowerSpec>; flowerbed?: Partial<FlowerBedSpec>; botanical?: Partial<BotanicalSpec>; underwater?: Partial<UnderwaterSpec>; vine?: Partial<VineSpec>; shading?: Partial<ShadingSpec>; accents?: Partial<WishingAccentsSpec> }>
+  'crop-tomato': {
+    kind: 'crop', name: '农场 · 番茄作物', seed: 6101,
+    trunk: { ...broadTrunk, height: 0.92, radius: 0.015 },
+    crown: { base: 0, top: 1, width: 0.40, depth: 1, roundness: 2, topBias: 1, coneShape: 1, irregularity: 0.2 },
+    branches: { ...stubBranches },
+    crop: {
+      species: 'tomato', height: 0.92, spread: 0.36, stemRadius: 0.014,
+      leafCount: 9, leafSize: 0.26, flowerCount: 7, fruitCount: 6, fruitSize: 0.072,
+      fruitSag: 0.58, indeterminate: true, soilMound: false, soilRadius: 0.25, witherIntensity: 0.90,
+      stemColor: '#3b8c24', leafColor: '#329e24', flowerColor: '#ffd82e',
+      fruitUnripeColor: '#c4e07b', fruitRipeColor: '#e84535', witherColor: '#9e7d3e', soilColor: '#66432b',
+    },
+  },
+  'crop-strawberry': {
+    kind: 'crop', name: '农场 · 草莓植株', seed: 6102,
+    trunk: { ...broadTrunk, height: 0.38, radius: 0.015 },
+    crown: { base: 0, top: 1, width: 0.36, depth: 1, roundness: 2, topBias: 1, coneShape: 1, irregularity: 0.2 },
+    branches: { ...stubBranches },
+    crop: {
+      species: 'strawberry', height: 0.36, spread: 0.30, stemRadius: 0.012,
+      leafCount: 8, leafSize: 0.16, flowerCount: 5, fruitCount: 4, fruitSize: 0.052,
+      fruitSag: 0.58, indeterminate: true, soilMound: false, soilRadius: 0.24, witherIntensity: 0.86,
+      stemColor: '#48a42c', leafColor: '#2f9c24', flowerColor: '#fffdf7',
+      fruitUnripeColor: '#f2edd0', fruitRipeColor: '#e62e3d', witherColor: '#9c783b', soilColor: '#66432b',
+    },
+  },
+  'crop-sunflower': {
+    kind: 'crop', name: '农场 · 向日葵', seed: 6103,
+    trunk: { ...broadTrunk, height: 1.44, radius: 0.024 },
+    crown: { base: 0, top: 1, width: 0.50, depth: 1, roundness: 2, topBias: 1, coneShape: 1, irregularity: 0.2 },
+    branches: { ...stubBranches },
+    crop: {
+      species: 'sunflower', height: 1.44, spread: 0.46, stemRadius: 0.024,
+      leafCount: 8, leafSize: 0.34, flowerCount: 1, fruitCount: 1, fruitSize: 0.160,
+      fruitSag: 0.44, indeterminate: false, soilMound: false, soilRadius: 0.28, witherIntensity: 0.94,
+      stemColor: '#428e26', leafColor: '#3ca028', flowerColor: '#ffcc18',
+      fruitUnripeColor: '#8d9e3a', fruitRipeColor: '#4f331b', witherColor: '#997438', soilColor: '#66432b',
+    },
+  },
+  'crop-chili': {
+    kind: 'crop', name: '农场 · 红椒作物', seed: 6104,
+    trunk: { ...broadTrunk, height: 0.78, radius: 0.015 },
+    crown: { base: 0, top: 1, width: 0.38, depth: 1, roundness: 2, topBias: 1, coneShape: 1, irregularity: 0.2 },
+    branches: { ...stubBranches },
+    crop: {
+      species: 'chili', height: 0.78, spread: 0.34, stemRadius: 0.013,
+      leafCount: 11, leafSize: 0.20, flowerCount: 6, fruitCount: 4, fruitSize: 0.068,
+      fruitSag: 0.54, indeterminate: true, soilMound: false, soilRadius: 0.24, witherIntensity: 0.88,
+      stemColor: '#368220', leafColor: '#2d9622', flowerColor: '#f8f6fc',
+      fruitUnripeColor: '#8cd44c', fruitRipeColor: '#ee4b2e', witherColor: '#967238', soilColor: '#66432b',
+    },
+  },
+  'crop-corn': {
+    kind: 'crop', name: '农场 · 甜玉米', seed: 6105,
+    trunk: { ...broadTrunk, height: 1.56, radius: 0.024 },
+    crown: { base: 0, top: 1, width: 0.54, depth: 1, roundness: 2, topBias: 1, coneShape: 1, irregularity: 0.2 },
+    branches: { ...stubBranches },
+    crop: {
+      species: 'corn', height: 1.56, spread: 0.50, stemRadius: 0.024,
+      leafCount: 9, leafSize: 0.52, flowerCount: 4, fruitCount: 3, fruitSize: 0.112,
+      fruitSag: 0.25, indeterminate: false, soilMound: false, soilRadius: 0.28, witherIntensity: 0.90,
+      stemColor: '#48992a', leafColor: '#48a82e', flowerColor: '#edd468',
+      fruitUnripeColor: '#b5d65c', fruitRipeColor: '#f5c224', witherColor: '#b08b46', soilColor: '#66432b',
+    },
+  },
+  'crop-carrot': {
+    kind: 'crop', name: '农场 · 胡萝卜', seed: 6106,
+    trunk: { ...broadTrunk, height: 0.38, radius: 0.015 },
+    crown: { base: 0, top: 1, width: 0.32, depth: 1, roundness: 2, topBias: 1, coneShape: 1, irregularity: 0.2 },
+    branches: { ...stubBranches },
+    crop: {
+      species: 'carrot', height: 0.38, spread: 0.28, stemRadius: 0.011,
+      leafCount: 8, leafSize: 0.20, flowerCount: 3, fruitCount: 1, fruitSize: 0.076,
+      fruitSag: 0.20, indeterminate: false, soilMound: false, soilRadius: 0.22, witherIntensity: 0.88,
+      stemColor: '#4ea82e', leafColor: '#35a428', flowerColor: '#fffdf7',
+      fruitUnripeColor: '#c7df6e', fruitRipeColor: '#f57218', witherColor: '#a27e3d', soilColor: '#66432b',
+    },
+  },
+  'crop-cabbage': {
+    kind: 'crop', name: '农场 · 翡翠包菜', seed: 6107,
+    trunk: { ...broadTrunk, height: 0.36, radius: 0.015 },
+    crown: { base: 0, top: 1, width: 0.36, depth: 1, roundness: 2, topBias: 1, coneShape: 1, irregularity: 0.2 },
+    branches: { ...stubBranches },
+    crop: {
+      species: 'cabbage', height: 0.36, spread: 0.34, stemRadius: 0.014,
+      leafCount: 8, leafSize: 0.17, flowerCount: 2, fruitCount: 1, fruitSize: 0.104,
+      fruitSag: 0.15, indeterminate: false, soilMound: false, soilRadius: 0.25, witherIntensity: 0.85,
+      stemColor: '#68bd44', leafColor: '#2c9638', flowerColor: '#ffe042',
+      fruitUnripeColor: '#c9eda4', fruitRipeColor: '#b7e87b', witherColor: '#9e8244', soilColor: '#66432b',
+    },
+  },
+  'crop-pumpkin': {
+    kind: 'crop', name: '农场 · 田园南瓜', seed: 6108,
+    trunk: { ...broadTrunk, height: 0.40, radius: 0.015 },
+    crown: { base: 0, top: 1, width: 0.46, depth: 1, roundness: 2, topBias: 1, coneShape: 1, irregularity: 0.2 },
+    branches: { ...stubBranches },
+    crop: {
+      species: 'pumpkin', height: 0.40, spread: 0.44, stemRadius: 0.013,
+      leafCount: 8, leafSize: 0.20, flowerCount: 3, fruitCount: 1, fruitSize: 0.118,
+      fruitSag: 0.20, indeterminate: true, soilMound: false, soilRadius: 0.30, witherIntensity: 0.86,
+      stemColor: '#3f8f26', leafColor: '#2e9624', flowerColor: '#ffbe1e',
+      fruitUnripeColor: '#88c94e', fruitRipeColor: '#f27412', witherColor: '#9c783b', soilColor: '#66432b',
+    },
+  },
+  'crop-eggplant': {
+    kind: 'crop', name: '农场 · 紫玉茄子', seed: 6109,
+    trunk: { ...broadTrunk, height: 0.84, radius: 0.015 },
+    crown: { base: 0, top: 1, width: 0.38, depth: 1, roundness: 2, topBias: 1, coneShape: 1, irregularity: 0.2 },
+    branches: { ...stubBranches },
+    crop: {
+      species: 'eggplant', height: 0.84, spread: 0.34, stemRadius: 0.014,
+      leafCount: 9, leafSize: 0.21, flowerCount: 5, fruitCount: 4, fruitSize: 0.062,
+      fruitSag: 0.52, indeterminate: true, soilMound: false, soilRadius: 0.24, witherIntensity: 0.88,
+      stemColor: '#3e8628', leafColor: '#2e9426', flowerColor: '#b97ee8',
+      fruitUnripeColor: '#98c96e', fruitRipeColor: '#631d8c', witherColor: '#967238', soilColor: '#66432b',
+    },
+  },
+} as const satisfies Record<string, Partial<Omit<TreeSpec, 'branches' | 'leaves' | 'fronds' | 'ground' | 'palm' | 'bamboo' | 'lotus' | 'flowers' | 'flowerbed' | 'botanical' | 'underwater' | 'vine' | 'crop' | 'shading' | 'accents'>> & { branches?: Partial<BranchSpec>; leaves?: Partial<LeafParams>; fronds?: Partial<FrondSpec>; ground?: Partial<GroundSpec>; palm?: Partial<PalmSpec>; bamboo?: Partial<BambooSpec>; lotus?: Partial<LotusSpec>; flowers?: Partial<FlowerSpec>; flowerbed?: Partial<FlowerBedSpec>; botanical?: Partial<BotanicalSpec>; underwater?: Partial<UnderwaterSpec>; vine?: Partial<VineSpec>; crop?: Partial<CropSpec>; shading?: Partial<ShadingSpec>; accents?: Partial<WishingAccentsSpec> }>
 
 export type PresetId = keyof typeof presets
 export const presetIds = Object.keys(presets) as PresetId[]
 
 export function presetSpec(id: PresetId, seed?: number): TreeSpec {
-  const p = presets[id] as unknown as Partial<Omit<TreeSpec, 'branches'>> & { branches?: Partial<BranchSpec>; leaves?: Partial<LeafParams>; fronds?: Partial<FrondSpec>; ground?: Partial<GroundSpec>; palm?: Partial<PalmSpec>; bamboo?: Partial<BambooSpec>; lotus?: Partial<LotusSpec>; flowers?: Partial<FlowerSpec>; flowerbed?: Partial<FlowerBedSpec>; botanical?: Partial<BotanicalSpec>; underwater?: Partial<UnderwaterSpec>; vine?: Partial<VineSpec>; shading?: Partial<ShadingSpec>; accents?: Partial<WishingAccentsSpec> }
+  const p = presets[id] as unknown as Partial<Omit<TreeSpec, 'branches'>> & { branches?: Partial<BranchSpec>; leaves?: Partial<LeafParams>; fronds?: Partial<FrondSpec>; ground?: Partial<GroundSpec>; palm?: Partial<PalmSpec>; bamboo?: Partial<BambooSpec>; lotus?: Partial<LotusSpec>; flowers?: Partial<FlowerSpec>; flowerbed?: Partial<FlowerBedSpec>; botanical?: Partial<BotanicalSpec>; underwater?: Partial<UnderwaterSpec>; vine?: Partial<VineSpec>; crop?: Partial<CropSpec>; shading?: Partial<ShadingSpec>; accents?: Partial<WishingAccentsSpec> }
   return {
     schemaVersion: 2, kind: p.kind!, name: p.name!, seed: seed ?? p.seed!,
     trunk: {
@@ -1544,6 +1670,7 @@ export function presetSpec(id: PresetId, seed?: number): TreeSpec {
         })),
       },
     } : {}),
+    ...(p.crop ? { crop: { ...defaultCrop, ...p.crop } } : {}),
     shading: { ...defaultShading, ...(p.shading ?? {}) },
     accents: { ...defaultAccents, ...(p.accents ?? {}) },
     normalEdit: defaultLeafNormalEdit(),
@@ -1558,7 +1685,7 @@ export function parseTreeSpec(value: unknown): TreeSpec {
   const data = value as Partial<TreeSpec>
   if (data.schemaVersion !== 2) throw new Error('需要 schemaVersion 2 的树配置')
   if (!treeKinds.includes(data.kind as TreeKind)) throw new Error('未知树种类型')
-  const base = presetSpec(({ broadleaf: 'broadleaf-round', conifer: 'conifer-standard', palm: 'palm-tropical', bamboo: 'bamboo-realistic', lotus: 'lotus-stemmed', grass: 'grass-clump', fern: 'fern', flowerbed: 'flowerbed-stemmed', botanical: 'botanical-shrub-a', underwater: 'underwater-kelp-tall', vine: 'vine-lush-ivy' } as const)[data.kind as TreeKind])
+  const base = presetSpec(({ broadleaf: 'broadleaf-round', conifer: 'conifer-standard', palm: 'palm-tropical', bamboo: 'bamboo-realistic', lotus: 'lotus-stemmed', grass: 'grass-clump', fern: 'fern', flowerbed: 'flowerbed-stemmed', botanical: 'botanical-shrub-a', underwater: 'underwater-kelp-tall', vine: 'vine-lush-ivy', crop: 'crop-tomato' } as const)[data.kind as TreeKind])
   const finite = (group: Record<string, unknown>, fallback: Record<string, unknown>) => {
     const out: Record<string, unknown> = { ...fallback }
     for (const [k, v] of Object.entries(group ?? {})) {
@@ -1951,6 +2078,34 @@ export function parseTreeSpec(value: unknown): TreeSpec {
     rawVine.paths = parsedPaths
     parsedVine = rawVine
   }
+  let parsedCrop: CropSpec | undefined
+  if (data.kind === 'crop' || data.crop) {
+    const cropFallback = base.crop ?? defaultCrop
+    const rawCropInput = (data.crop ?? {}) as Record<string, unknown>
+    const rawCrop = finite(rawCropInput as never, cropFallback as never) as unknown as CropSpec
+    if (!(cropSpeciesIds as readonly string[]).includes(rawCrop.species)) rawCrop.species = cropFallback.species
+    rawCrop.height = clampIn(rawCrop.height, 0.25, 2.20)
+    rawCrop.spread = clampIn(rawCrop.spread, 0.18, 1.20)
+    rawCrop.stemRadius = clampIn(rawCrop.stemRadius, 0.008, 0.055)
+    rawCrop.leafCount = Math.round(clampIn(rawCrop.leafCount, 3, 16))
+    rawCrop.leafSize = clampIn(rawCrop.leafSize, 0.10, 0.75)
+    rawCrop.flowerCount = Math.round(clampIn(rawCrop.flowerCount, 1, 16))
+    rawCrop.fruitCount = Math.round(clampIn(rawCrop.fruitCount, 1, 14))
+    rawCrop.fruitSize = clampIn(rawCrop.fruitSize, 0.03, 0.28)
+    rawCrop.fruitSag = clampIn(rawCrop.fruitSag, 0, 1)
+    rawCrop.indeterminate = typeof rawCropInput.indeterminate === 'boolean' ? rawCropInput.indeterminate : cropFallback.indeterminate
+    rawCrop.soilMound = typeof rawCropInput.soilMound === 'boolean' ? rawCropInput.soilMound : cropFallback.soilMound
+    rawCrop.soilRadius = clampIn(rawCrop.soilRadius, 0.15, 0.65)
+    rawCrop.witherIntensity = clampIn(rawCrop.witherIntensity, 0.20, 1.30)
+    rawCrop.stemColor = validHex(rawCrop.stemColor, cropFallback.stemColor)
+    rawCrop.leafColor = validHex(rawCrop.leafColor, cropFallback.leafColor)
+    rawCrop.flowerColor = validHex(rawCrop.flowerColor, cropFallback.flowerColor)
+    rawCrop.fruitUnripeColor = validHex(rawCrop.fruitUnripeColor, cropFallback.fruitUnripeColor)
+    rawCrop.fruitRipeColor = validHex(rawCrop.fruitRipeColor, cropFallback.fruitRipeColor)
+    rawCrop.witherColor = validHex(rawCrop.witherColor, cropFallback.witherColor)
+    rawCrop.soilColor = validHex(rawCrop.soilColor, cropFallback.soilColor)
+    parsedCrop = rawCrop
+  }
   return {
     schemaVersion: 2, kind: data.kind as TreeKind, name: String(data.name ?? base.name),
     seed: Number.isInteger(data.seed) ? data.seed! : base.seed,
@@ -1968,6 +2123,7 @@ export function parseTreeSpec(value: unknown): TreeSpec {
     ...(parsedBotanical ? { botanical: parsedBotanical } : {}),
     ...(parsedUnderwater ? { underwater: parsedUnderwater } : {}),
     ...(parsedVine ? { vine: parsedVine } : {}),
+    ...(parsedCrop ? { crop: parsedCrop } : {}),
     shading: parsedShading,
     accents: parsedAccents,
     normalEdit: parseLeafNormalEdit(data.normalEdit),

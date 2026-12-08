@@ -376,8 +376,14 @@ describe('User Feedback: Click-Only Texture Preview, Fast Switching, Bark/Grass 
     const parsedFbx = parseFbxBinaryTopNodes(fbxBundle.files[0].data)
     expect(parsedFbx.version).toBe(7400)
     expect(parsedFbx.topNames).toEqual([
-      'FBXHeaderExtension', 'GlobalSettings', 'Documents', 'References', 'Definitions', 'Objects', 'Connections',
+      'FBXHeaderExtension', 'FileId', 'CreationTime', 'Creator',
+      'GlobalSettings', 'Documents', 'References', 'Definitions', 'Objects', 'Connections',
     ])
+    // Autodesk C++ FBX SDK (Unreal Engine 5 Interchange FFbxParser) 16-byte footer alignment invariant
+    expect((fbxBundle.files[0].data.byteLength - 140) % 16).toBe(0)
+    expect(parsedFbx.allNodeNames.has('SceneInfo')).toBe(true)
+    expect(parsedFbx.allNodeNames.has('PropertyTemplate')).toBe(true)
+    expect(parsedFbx.allNodeNames.has('LayerElementSmoothing')).toBe(true)
     expect(parsedFbx.allNodeNames.has('Geometry')).toBe(true)
     expect(parsedFbx.allNodeNames.has('Model')).toBe(true)
     expect(parsedFbx.allNodeNames.has('Material')).toBe(true)

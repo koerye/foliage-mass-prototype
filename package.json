@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
-    "test": "vitest run --maxWorkers=2 --testTimeout=30000",
+    "test": "vitest run --maxWorkers=2 --testTimeout=30000 --execArgv=--max-old-space-size=4096",
     "preview": "vite preview --host 127.0.0.1",
     "electron": "npm run build && electron electron/main.mjs",
     "electron:dev": "node electron/dev-runner.mjs",

@@ -421,6 +421,8 @@ export class PaintedGrassLayer {
   private prototypes = new Map<GrassSpeciesId, GrassPrototype>()
   private meshes = new Map<GrassSpeciesId, InstancedMesh>()
   private capacities = new Map<GrassSpeciesId, number>()
+  private syncedClusters = new Map<GrassSpeciesId, GrassPaintCluster[]>()
+  private growthModified = false
   private counts: Record<GrassSpeciesId, number> = { broad: 0, narrow: 0, dense: 0, reed: 0, clover: 0 }
   private totalClusters = 0
   private totalTriangles = 0
@@ -515,6 +517,9 @@ export class PaintedGrassLayer {
       inst.setColorAt(prevCount, col)
       inst.count = nextCount
       this.counts[sp] = nextCount
+      let arr = this.syncedClusters.get(sp)
+      if (!arr) { arr = []; this.syncedClusters.set(sp, arr) }
+      arr.push(c)
       this.totalClusters++
       this.totalTriangles += proto.trianglesPerInstance
       dirtyMeshes.add(inst)
@@ -561,6 +566,7 @@ export class PaintedGrassLayer {
       const sp = info.id
       const items = buckets[sp]
       this.counts[sp] = items.length
+      this.syncedClusters.set(sp, items)
 
       if (items.length === 0) {
         const existing = this.meshes.get(sp)
@@ -596,6 +602,77 @@ export class PaintedGrassLayer {
     this.totalClusters = list.length
     this.totalTriangles = totalTris
     this.activeDrawCalls = drawCalls
+    this.growthModified = false
+  }
+
+  /** Returns active instanced grass meshes paired with their ordered cluster records (for growth animation & GLB export). */
+  getGrowthInstanceMeshes(): { species: GrassSpeciesId; mesh: InstancedMesh; clusters: GrassPaintCluster[] }[] {
+    const out: { species: GrassSpeciesId; mesh: InstancedMesh; clusters: GrassPaintCluster[] }[] = []
+    for (const info of GRASS_SPECIES_LIST) {
+      const mesh = this.meshes.get(info.id)
+      const clusters = this.syncedClusters.get(info.id)
+      if (mesh && mesh.count > 0 && clusters && clusters.length > 0) {
+        out.push({ species: info.id, mesh, clusters })
+      }
+    }
+    return out
+  }
+
+  /** Applies per-cluster elastic growth scale factors `[sx, sy, sz]` onto live GPU instance matrices at 60fps. */
+  applyGrowthScales(
+    scaleAt: (mesh: InstancedMesh, index: number, cluster: GrassPaintCluster) => [number, number, number],
+  ): void {
+    const pos = new Vector3()
+    const euler = new Euler(0, 0, 0, 'YXZ')
+    const quat = new Quaternion()
+    const scl = new Vector3()
+    const mat4 = new Matrix4()
+    this.growthModified = true
+
+    for (const info of GRASS_SPECIES_LIST) {
+      const inst = this.meshes.get(info.id)
+      const items = this.syncedClusters.get(info.id)
+      if (!inst || !items || inst.count <= 0) continue
+      const len = Math.min(inst.count, items.length)
+      for (let i = 0; i < len; i++) {
+        const c = items[i]
+        const [sx, sy, sz] = scaleAt(inst, i, c)
+        pos.set(c.x, c.y, c.z)
+        euler.set(MathUtils.degToRad(c.tiltX), MathUtils.degToRad(c.yaw), MathUtils.degToRad(c.tiltZ), 'YXZ')
+        quat.setFromEuler(euler)
+        scl.set(c.scale * sx, c.scale * sy, c.scale * sz)
+        mat4.compose(pos, quat, scl)
+        inst.setMatrixAt(i, mat4)
+      }
+      inst.instanceMatrix.needsUpdate = true
+    }
+  }
+
+  /** Restores exact untouched rest matrices for all painted grass clusters. */
+  resetGrowthScales(): void {
+    if (!this.growthModified) return
+    this.growthModified = false
+    const pos = new Vector3()
+    const euler = new Euler(0, 0, 0, 'YXZ')
+    const quat = new Quaternion()
+    const scl = new Vector3()
+    const mat4 = new Matrix4()
+    for (const info of GRASS_SPECIES_LIST) {
+      const inst = this.meshes.get(info.id)
+      const items = this.syncedClusters.get(info.id)
+      if (!inst || !items || inst.count <= 0) continue
+      const len = Math.min(inst.count, items.length)
+      for (let i = 0; i < len; i++) {
+        const c = items[i]
+        pos.set(c.x, c.y, c.z)
+        euler.set(MathUtils.degToRad(c.tiltX), MathUtils.degToRad(c.yaw), MathUtils.degToRad(c.tiltZ), 'YXZ')
+        quat.setFromEuler(euler)
+        scl.set(c.scale, c.scale, c.scale)
+        mat4.compose(pos, quat, scl)
+        inst.setMatrixAt(i, mat4)
+      }
+      inst.instanceMatrix.needsUpdate = true
+    }
   }
 
   /** Paints new grass tufts inside circle `(cx, cz, opts.radius)` with Poisson spacing & optional path avoidance. */

@@ -73,6 +73,7 @@ const defaultPresetForKind: Record<TreeKind, PresetId> = {
   botanical: 'botanical-shrub-a',
   underwater: 'underwater-coral-pink',
   vine: 'vine-lush-ivy',
+  crop: 'crop-tomato',
 }
 
 export function createAiPart(kind: TreeKind, label?: string, seed?: number): AiPart {
@@ -509,6 +510,7 @@ export function wholeSyncTargets(scene: AiSceneSpec, lead: AiPart, path: string,
   if (path.startsWith('flowerbed.')) return scene.parts.filter(p => p.spec.kind === 'flowerbed')
   if (path.startsWith('underwater.')) return scene.parts.filter(p => p.spec.kind === 'underwater')
   if (path.startsWith('vine.')) return scene.parts.filter(p => p.spec.kind === 'vine')
+  if (path.startsWith('crop.')) return scene.parts.filter(p => p.spec.kind === 'crop')
   // ground.*, flowers.*, trunk.* (non-bark), crown.*, branches.* sync across all parts sharing the lead kind
   const sameKind = scene.parts.filter(p => p.spec.kind === lead.spec.kind)
   return sameKind.length ? sameKind : [lead]

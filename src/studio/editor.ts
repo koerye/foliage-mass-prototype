@@ -563,7 +563,7 @@ export class CrownEditor {
 
   private get isGroundKind() {
     const k = this.host.spec().kind
-    return k === 'grass' || k === 'fern' || k === 'flowerbed' || k === 'bamboo' || k === 'lotus' || k === 'botanical' || k === 'underwater' || k === 'vine'
+    return k === 'grass' || k === 'fern' || k === 'flowerbed' || k === 'bamboo' || k === 'lotus' || k === 'botanical' || k === 'underwater' || k === 'vine' || k === 'crop'
   }
 
   private currentSkeleton(): Skeleton {

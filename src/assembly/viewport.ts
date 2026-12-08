@@ -98,6 +98,7 @@ export class AssemblyViewport {
   private observer: ResizeObserver
   private pointerDownPos = { x: 0, y: 0 }
   private pointerDownValid = false
+  private readonly renderListeners = new Set<(now: number) => void>()
 
   constructor(
     readonly host: HTMLElement,
@@ -1103,8 +1104,14 @@ export class AssemblyViewport {
     }
   }
 
+  addRenderListener(fn: (now: number) => void): () => void {
+    this.renderListeners.add(fn)
+    return () => { this.renderListeners.delete(fn) }
+  }
+
   private animate = (now: number) => {
     this.frameId = requestAnimationFrame(this.animate)
+    for (const fn of this.renderListeners) fn(now)
     if (this.windEnabled) {
       foliageWind.uWindTime.value = now * 0.001
       foliageWind.uWindStrength.value = 0.078

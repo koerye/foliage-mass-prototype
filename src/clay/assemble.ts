@@ -193,6 +193,7 @@ export function buildClayAsset(rawSpec: ClayAssetSpec): BuiltClayAsset {
   const group = dispatchClayBuilder(spec, materials)
   group.userData.clayArchetype = spec.archetype
   group.userData.claySeed = spec.seed
+  group.userData.claySpec = spec
 
   // Real-time QEM edge-collapse decimation (0 ms passthrough when level <= 0.005 & facetStyle <= 0.02)
   let sourceTriangles = 0

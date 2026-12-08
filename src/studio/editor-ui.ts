@@ -350,7 +350,7 @@ export function bindEditToolsUi(opts: EditToolsOptions) {
     const sub: EditSubMode = ed?.subMode ?? 'nodes'
     const spec = opts.getSpec()
     const isVine = spec?.kind === 'vine'
-    const ground = spec ? (spec.kind === 'grass' || spec.kind === 'fern' || spec.kind === 'flowerbed' || spec.kind === 'bamboo' || spec.kind === 'lotus' || spec.kind === 'botanical' || spec.kind === 'underwater' || spec.kind === 'vine') : false
+    const ground = spec ? (spec.kind === 'grass' || spec.kind === 'fern' || spec.kind === 'flowerbed' || spec.kind === 'bamboo' || spec.kind === 'lotus' || spec.kind === 'botanical' || spec.kind === 'underwater' || spec.kind === 'vine' || spec.kind === 'crop') : false
     for (const btn of tabBtns) {
       const k = btn.dataset.editSub
       if (isVine) {

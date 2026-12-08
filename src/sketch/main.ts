@@ -19,6 +19,7 @@ import { bindGlbExportPopover } from '../studio/glb-export-ui'
 import { SnapshotHistory } from '../studio/history'
 import { createTextureRegistry } from '../studio/texture-slots'
 import type { TreeAsset } from '../tree/assemble'
+import { createPlantGrowthRig, defaultGrowthSpecForAsset, parseGrowthSpec } from '../tree/growth'
 import type { BarkStyle } from '../tree/spec'
 import { lightingPresets, type LightingPreset } from '../viewport'
 import {
@@ -1252,8 +1253,15 @@ byId('sk-png-alpha').onclick = () => {
 bindGlbExportPopover({
   triggerButton: byId<HTMLButtonElement>('glb'),
   getRoot: () => generatedAsset?.group,
+  getGrowthExport: () => {
+    if (!generatedAsset) return undefined
+    return {
+      spec: defaultGrowthSpecForAsset(generatedAsset.group),
+      active: true,
+    }
+  },
   exportBlob: opts => exportGlb(generatedAsset!.group, opts),
-  getFilename: opts => `${fileSlug()}${opts.mode === 'merged' ? '-merged' : ''}.glb`,
+  getFilename: opts => `${fileSlug()}${opts.mode === 'merged' ? '-merged' : ''}${opts.exportGrowthAnimation ? '-growth' : ''}.glb`,
   getLightingPreset: () => doc.settings.lighting,
   saveBlob,
   message,
@@ -1342,4 +1350,10 @@ rebuildSketchVisuals()
   setCamera: setCameraPreset,
   snapshotCanvas: () => capturePng(false),
   stats: () => generatedAsset?.stats ?? { branches: 0, twigs: 0, leaves: 0, flowers: 0, triangles: 0, ms: 0 },
+  probeGrowth: (rawSpec?: unknown, sampleCount = 9) => {
+    if (!generatedAsset) throw new Error('Sketch tree has not been generated yet')
+    const rig = createPlantGrowthRig(generatedAsset.group, { skeleton: generatedAsset.skeleton })
+    const gSpec = parseGrowthSpec(rawSpec ?? defaultGrowthSpecForAsset(generatedAsset.group))
+    return rig.probe(gSpec, sampleCount)
+  },
 }

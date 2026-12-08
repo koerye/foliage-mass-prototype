@@ -23,6 +23,7 @@ import {
 } from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { exportGlb, type ExportGlbOptions } from '../export-glb'
+import { createPlantGrowthRig, defaultGrowthSpecForAsset, parseGrowthSpec } from '../tree/growth'
 import { blobToBase64, mountDesktopToolbarBadge, tryDesktopSaveBlob } from '../studio/desktop-bridge'
 import { bindGlbExportPopover } from '../studio/glb-export-ui'
 import { mountPresetLibrary, type PresetLibraryTab } from '../studio/preset-library'
@@ -2152,6 +2153,13 @@ byId('png-alpha').addEventListener('click', () => { void exportPng(true) })
 bindGlbExportPopover({
   triggerButton: byId<HTMLButtonElement>('glb'),
   getRoot: () => built?.group,
+  getGrowthExport: () => {
+    if (!built) return undefined
+    return {
+      spec: defaultGrowthSpecForAsset(built.group),
+      active: true,
+    }
+  },
   exportBlob: opts => {
     if (!built) return Promise.reject(new Error('当前没有可导出的粘土模型'))
     return withFinalMaterials(() => exportGlb(built!.group, opts))
@@ -2169,7 +2177,7 @@ bindGlbExportPopover({
       lodAsset.dispose()
     }
   },
-  getFilename: opts => `${currentSlug()}${opts.mode === 'separate' ? '-parts' : ''}.glb`,
+  getFilename: opts => `${currentSlug()}${opts.mode === 'separate' ? '-parts' : ''}${opts.exportGrowthAnimation ? '-growth' : ''}.glb`,
   getLightingPreset: () => clayLightingToStoreLighting(lightingPreset),
   saveBlob,
   message,
@@ -2441,6 +2449,12 @@ const clayStudioApi = {
   exportGlbBase64: async (opts?: ExportGlbOptions) => {
     const blob = await exportCurrentGlbBlob(opts)
     return blobToBase64(blob)
+  },
+  probeGrowth: (rawSpec?: unknown, sampleCount = 9) => {
+    if (!built) throw new Error('No built clay asset available')
+    const rig = createPlantGrowthRig(built.group)
+    const gSpec = parseGrowthSpec(rawSpec ?? defaultGrowthSpecForAsset(built.group))
+    return rig.probe(gSpec, sampleCount)
   },
   stats: () => ({
     parts: built?.stats.parts ?? 0,

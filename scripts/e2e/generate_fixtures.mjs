@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 // Deterministic zero-dependency generator for the 9 synthetic E2E fixtures in scripts/e2e/fixtures/.
 import fs from 'node:fs'
 import path from 'node:path'

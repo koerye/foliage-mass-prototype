@@ -5,7 +5,7 @@ import { CrownEnvelope, evalProfileCurve } from '../tree/envelope'
 import { lodPresets } from '../tree/optimize'
 import {
   botanicalLayoutLabels, botanicalLayouts,
-  defaultAccents, defaultLeafNormalEdit, defaultTrunkSculpt, defaultUnderwater, defaultVine, isWoodSculptActive,
+  defaultAccents, defaultCrop, defaultLeafNormalEdit, defaultTrunkSculpt, defaultUnderwater, defaultVine, isWoodSculptActive,
   woodSculptStyleIds, woodSculptStyleMeta,
   type TreeKind, type TreeSpec, type TrunkSculptSpec, type WoodSculptStyleId,
 } from '../tree/spec'
@@ -484,6 +484,43 @@ export const sections: Section[] = [
     r('vine.tintVariance', '明度随机', 0, 1, .01),
     r('vine.alphaCutoff', 'Alpha 裁切', .05, .9, .01),
   ] },
+  { title: '农场作物 · 形态与挂果', kinds: ['crop'], open: true,
+    extra: '<p class="s-note">底部「🌱 生长动画」切换为「🌾 农场阶段」即可交互预览 <b>破土 → 发芽 → 成苗 → 开花 → 结果 → 枯萎</b> 六阶段并导出多动画栈 FBX/GLB！</p>',
+    fields: [
+      { path: 'crop.species', label: '作物品种', type: 'select', options: [
+        ['tomato', '🍅 番茄作物（木桩羽叶 + 五角黄花 + 红青挂果）'],
+        ['strawberry', '🍓 草莓植株（三层抛物线莲座 + 圆瓣白花 + 红果视窗）'],
+        ['carrot', '🥕 胡萝卜（破土暖橙肉质根 + 喷泉羽裂叶 + 白伞花）'],
+        ['cabbage', '🥬 翡翠包菜（浑圆玉白菜心 + 十字抱球翠叶 + 十字黄花）'],
+        ['pumpkin', '🎃 田园南瓜（八棱金橙主瓜 + C形匍匐蔓 + 掌状瓜叶）'],
+        ['eggplant', '🍆 紫玉茄子（木桩波缘叶 + 紫星花 + 亮紫弯茄）'],
+        ['chili', '🌶️ 红椒作物（木桩阔卵叶 + 瓷白六瓣花 + 四棱甜椒）'],
+        ['sunflower', '🌻 向日葵（挺拔粗茎 + 大黄花盘 + 结籽垂头）'],
+        ['corn', '🌽 甜玉米（节间高秆 + 拱弯剑叶 + 金黄果穗）'],
+      ] },
+      r('crop.height', '成株高度 m', .25, 2.20, .01),
+      r('crop.spread', '冠幅半径 m', .18, 1.20, .01),
+      r('crop.stemRadius', '主茎粗细 m', .008, .055, .001),
+      r('crop.leafCount', '真叶数量', 3, 16, 1),
+      r('crop.leafSize', '叶片长度 m', .10, .75, .01),
+      r('crop.flowerCount', '开花数量', 1, 16, 1),
+      r('crop.fruitCount', '挂果数量', 1, 14, 1),
+      r('crop.fruitSize', '果实尺寸 m', .03, .28, .001),
+      r('crop.fruitSag', '挂果压枝弯垂', 0, 1, .01, '结果期果穗在重力下自然压弯的弧度'),
+      { path: 'crop.indeterminate', label: '无限生长（顶果保留青橙转色）', type: 'checkbox', hint: '勾选后在结果期（Stage 4）顶部保留 1-2 颗青绿/橙色转色果，贴合真实番茄层次' },
+      { path: 'crop.soilMound', label: '包含农田培土堆底座', type: 'checkbox' },
+      r('crop.soilRadius', '培土半径 m', .15, .65, .01, '', s => Boolean((s.crop ?? defaultCrop).soilMound)),
+      r('crop.witherIntensity', '枯萎弯折与卷叶强度', .20, 1.30, .01, '控制枯萎期（Stage 5）主茎 J 形失水弯钩与枯叶下垂幅度'),
+    ] },
+  { title: '农场作物 · 阶段配色', kinds: ['crop'], open: true, fields: [
+    { path: 'crop.stemColor', label: '主茎与宿存萼片色', type: 'color' },
+    { path: 'crop.leafColor', label: '成苗叶片主色', type: 'color' },
+    { path: 'crop.flowerColor', label: '花瓣主色', type: 'color' },
+    { path: 'crop.fruitUnripeColor', label: '青果 / 转色期色', type: 'color' },
+    { path: 'crop.fruitRipeColor', label: '成熟果实主色', type: 'color' },
+    { path: 'crop.witherColor', label: '枯萎期焦黄褐色', type: 'color' },
+    { path: 'crop.soilColor', label: '农田土壤颜色', type: 'color' },
+  ] },
   { title: '花丛模板（带杆 / 纯花）', kinds: ['flowerbed'], open: true,
     extra: textureRow('blossom', '单朵花贴图', '带 Alpha 的 PNG/WebP（单朵花居中）；取消勾选「显示植物杆」即可切换为纯花版本') +
       textureRow('stemLeaf', '茎叶贴图（Alpha）', '带 Alpha 的 PNG/WebP（叶柄朝下），用于带杆模式下的花茎叶片') +
@@ -602,6 +639,9 @@ export function getPath(spec: TreeSpec, path: string): unknown {
   if (parts[0] === 'vine' && !spec.vine) {
     return (defaultVine as unknown as Record<string, unknown>)[parts[1]]
   }
+  if (parts[0] === 'crop' && !spec.crop) {
+    return (defaultCrop as unknown as Record<string, unknown>)[parts[1]]
+  }
   if (parts[0] === 'normalEdit' && !spec.normalEdit) {
     return (defaultLeafNormalEdit() as unknown as Record<string, unknown>)[parts[1]]
   }
@@ -626,7 +666,9 @@ export function setPath(spec: TreeSpec, path: string, value: unknown): TreeSpec 
       ? { ...defaultUnderwater, ...(spec.underwater ?? {}) }
       : group === 'vine'
         ? { ...defaultVine, ...(spec.vine ?? {}) }
-        : group === 'normalEdit'
+        : group === 'crop'
+          ? { ...defaultCrop, ...(spec.crop ?? {}) }
+          : group === 'normalEdit'
           ? { ...defaultLeafNormalEdit(), ...(spec.normalEdit ?? {}) }
           : (spec[group] as object)
   return { ...spec, [group]: { ...base, [key]: value } }
